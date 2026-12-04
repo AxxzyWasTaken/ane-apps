@@ -46,17 +46,16 @@ Install the two scripts on `PATH` (e.g. `/usr/local/bin/ane-spotlight-ui` and
 -- ~/.config/hypr/autostart.lua
 o.launch_on_start("ane-spotlight-ui --daemon")
 
--- ~/.config/hypr/windows.lua (or hyprland.lua): the draggable floating glass window.
+-- ~/.config/hypr/windows.lua (or looknfeel.lua): the draggable floating glass window.
 -- rounding = 24 matches the glass corner radius in style.css, so the blur stops
--- exactly at the glass edge; the move puts the glass top at 16 % of the screen
--- (it grows downwards as results open). `center = true` works too, but then the
--- open results reach far down the screen.
+-- exactly at the glass edge. Omit a static `move = ...` rule so Spotlight can
+-- remember where you dragged it across close/reopen (Ctrl+0 or double-clicking
+-- the top grab pill resets it back to top-center).
 o.window("^org\\.aurora\\.AneSpotlight$", {
   float = true,
   pin = true,
   border_size = 0,
   rounding = 24,
-  move = { "(monitor_w*0.5-window_w*0.5)", "(monitor_h*0.16)" },
 })
 
 -- ~/.config/hypr/bindings.lua: take over SUPER + SPACE from the Omarchy menu.

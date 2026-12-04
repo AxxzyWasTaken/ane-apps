@@ -3154,6 +3154,100 @@ func parseANEMs(s string) (float64, bool) {
 	return v, true
 }
 
+func unquoteSystemdVal(v string) string {
+	if len(v) >= 3 && strings.HasPrefix(v, "$'") && strings.HasSuffix(v, "'") {
+		v = v[2 : len(v)-1]
+		v = strings.ReplaceAll(v, `\'`, `'`)
+		v = strings.ReplaceAll(v, `\\`, `\`)
+		return v
+	}
+	if len(v) >= 2 && v[0] == '\'' && v[len(v)-1] == '\'' {
+		return v[1 : len(v)-1]
+	}
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		return v[1 : len(v)-1]
+	}
+	return v
+}
+
+// sessionEnv returns the live graphical user session environment so apps,
+// Omarchy actions, xdg-open, and wl-copy always see WAYLAND_DISPLAY, DISPLAY,
+// HYPRLAND_INSTANCE_SIGNATURE, OMARCHY_PATH, and /usr/share/omarchy/bin even
+// if ane-spotlightd booted before the compositor finished importing them.
+func (d *Daemon) sessionEnv() []string {
+	envMap := make(map[string]string)
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if !d.disableSystemctl {
+		if out, err := exec.Command("systemctl", "--user", "show-environment").Output(); err == nil {
+			for _, line := range strings.Split(string(out), "\n") {
+				line = strings.TrimSpace(line)
+				if k, v, ok := strings.Cut(line, "="); ok && k != "" {
+					envMap[k] = unquoteSystemdVal(v)
+				}
+			}
+		}
+	}
+	rt := envMap["XDG_RUNTIME_DIR"]
+	if rt == "" {
+		rt = fmt.Sprintf("/run/user/%d", os.Getuid())
+		envMap["XDG_RUNTIME_DIR"] = rt
+	}
+	if envMap["WAYLAND_DISPLAY"] == "" {
+		if entries, err := os.ReadDir(rt); err == nil {
+			for _, e := range entries {
+				name := e.Name()
+				if strings.HasPrefix(name, "wayland-") && !strings.HasSuffix(name, ".lock") {
+					envMap["WAYLAND_DISPLAY"] = name
+					break
+				}
+			}
+		}
+	}
+	if envMap["HYPRLAND_INSTANCE_SIGNATURE"] == "" {
+		if entries, err := os.ReadDir(filepath.Join(rt, "hypr")); err == nil {
+			for _, e := range entries {
+				if e.IsDir() {
+					envMap["HYPRLAND_INSTANCE_SIGNATURE"] = e.Name()
+					break
+				}
+			}
+		}
+	}
+	if st, err := os.Stat("/usr/share/omarchy/bin"); err == nil && st.IsDir() {
+		p := envMap["PATH"]
+		if !strings.Contains(":"+p+":", ":/usr/share/omarchy/bin:") {
+			if p == "" {
+				envMap["PATH"] = "/usr/share/omarchy/bin:/usr/local/bin:/usr/bin"
+			} else {
+				envMap["PATH"] = "/usr/share/omarchy/bin:" + p
+			}
+		}
+	}
+	out := make([]string, 0, len(envMap))
+	for k, v := range envMap {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+func (d *Daemon) startDetached(name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	cmd.Env = d.sessionEnv()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		log.Printf("ane-spotlightd: start %s failed: %v", name, err)
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
+}
+
 func (d *Daemon) handleAction(req Request) map[string]any {
 	switch req.Action {
 	case "toggle_voice_isolate":
@@ -3179,8 +3273,9 @@ func (d *Daemon) handleAction(req Request) map[string]any {
 		return map[string]any{"ok": true, "message": "Incremental Clipstral re-index started"}
 
 	case "whisper_toggle":
-		cmd := exec.Command("/usr/local/bin/ane-whisper", "toggle")
-		_ = cmd.Start()
+		if err := d.startDetached("/usr/local/bin/ane-whisper", "toggle"); err != nil {
+			return map[string]any{"ok": false, "message": "ane-whisper failed: " + err.Error()}
+		}
 		return map[string]any{"ok": true, "message": "Toggled ANE Whisper dictation"}
 
 	case "upscale":
@@ -3240,6 +3335,7 @@ func (d *Daemon) handleAction(req Request) map[string]any {
 			cmd = exec.Command("wl-copy")
 			cmd.Stdin = strings.NewReader(txt)
 		}
+		cmd.Env = d.sessionEnv()
 		if err := cmd.Run(); err != nil {
 			return map[string]any{"ok": false, "message": "wl-copy failed: " + err.Error()}
 		}
@@ -3256,40 +3352,50 @@ func (d *Daemon) handleAction(req Request) map[string]any {
 		if !isSafeHTTPURL(target) {
 			return map[string]any{"ok": false, "message": "invalid or unsupported URL"}
 		}
-		cmd := exec.Command("xdg-open", target)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		_ = cmd.Start()
+		if err := d.startDetached("xdg-open", target); err != nil {
+			return map[string]any{"ok": false, "message": err.Error()}
+		}
 		return map[string]any{"ok": true, "message": "Opened " + target}
 
 	case "open":
 		if isSafeHTTPURL(req.URL) {
-			cmd := exec.Command("xdg-open", req.URL)
-			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-			_ = cmd.Start()
+			if err := d.startDetached("xdg-open", req.URL); err != nil {
+				return map[string]any{"ok": false, "message": err.Error()}
+			}
 			return map[string]any{"ok": true, "message": "Opened " + req.URL}
 		}
 		if isSafeHTTPURL(req.Path) {
-			cmd := exec.Command("xdg-open", req.Path)
-			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-			_ = cmd.Start()
+			if err := d.startDetached("xdg-open", req.Path); err != nil {
+				return map[string]any{"ok": false, "message": err.Error()}
+			}
 			return map[string]any{"ok": true, "message": "Opened " + req.Path}
 		}
 		if req.ID != "" {
 			d.mu.RLock()
 			it, ok := d.items[req.ID]
-			var itemExec, itemCat, itemID string
+			var itemExec, itemCat, itemID, itemPath string
 			if ok {
 				itemExec = it.Exec
 				itemCat = it.Category
 				itemID = it.ID
+				itemPath = it.Path
 			}
 			d.mu.RUnlock()
-			if ok && (itemCat == "apps" || itemCat == "commands") && itemExec != "" {
+			if ok && (itemCat == "apps" || itemCat == "commands") && (itemExec != "" || strings.HasSuffix(itemPath, ".desktop")) {
 				d.recordLaunch(Request{ID: itemID})
-				cmd := exec.Command("sh", "-c", itemExec)
-				cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-				_ = cmd.Start()
-				return map[string]any{"ok": true, "message": "Launched app"}
+				if itemCat == "apps" && strings.HasSuffix(itemPath, ".desktop") {
+					if _, err := exec.LookPath("gio"); err == nil {
+						if err := d.startDetached("gio", "launch", itemPath); err == nil {
+							return map[string]any{"ok": true, "message": "Launched app"}
+						}
+					}
+				}
+				if itemExec != "" {
+					if err := d.startDetached("sh", "-c", itemExec); err != nil {
+						return map[string]any{"ok": false, "message": err.Error()}
+					}
+					return map[string]any{"ok": true, "message": "Launched app"}
+				}
 			}
 		}
 		if req.Exec != "" {
@@ -3297,9 +3403,9 @@ func (d *Daemon) handleAction(req Request) map[string]any {
 				return map[string]any{"ok": false, "message": "untrusted exec command"}
 			}
 			d.recordLaunch(req)
-			cmd := exec.Command("sh", "-c", req.Exec)
-			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-			_ = cmd.Start()
+			if err := d.startDetached("sh", "-c", req.Exec); err != nil {
+				return map[string]any{"ok": false, "message": err.Error()}
+			}
 			return map[string]any{"ok": true, "message": "Launched app"}
 		}
 		if req.Path != "" {
@@ -3311,9 +3417,9 @@ func (d *Daemon) handleAction(req Request) map[string]any {
 				return map[string]any{"ok": false, "message": "invalid file path"}
 			}
 			d.recordLaunch(req)
-			cmd := exec.Command("xdg-open", req.Path)
-			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-			_ = cmd.Start()
+			if err := d.startDetached("xdg-open", req.Path); err != nil {
+				return map[string]any{"ok": false, "message": err.Error()}
+			}
 			return map[string]any{"ok": true, "message": "Opened " + filepath.Base(req.Path)}
 		}
 		return map[string]any{"ok": false, "message": "missing path or exec"}
@@ -3322,9 +3428,9 @@ func (d *Daemon) handleAction(req Request) map[string]any {
 		if req.Path == "" {
 			return map[string]any{"ok": false, "message": "missing path"}
 		}
-		cmd := exec.Command("xdg-open", filepath.Dir(req.Path))
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		_ = cmd.Start()
+		if err := d.startDetached("xdg-open", filepath.Dir(req.Path)); err != nil {
+			return map[string]any{"ok": false, "message": err.Error()}
+		}
 		return map[string]any{"ok": true, "message": "Opened folder"}
 
 	default:

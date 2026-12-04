@@ -27,6 +27,7 @@ import os
 import re
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -978,6 +979,15 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._drag_ok = False
         self._moved_at = 0.0         # last compositor move (focus may blink meanwhile)
         self._autohide_id = 0
+        self._restore_pos_id = 0
+        self._results_query = ""
+        self._activate_on_results: tuple[str, bool] | None = None
+        self._pos_state_path = (
+            Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
+            / "ane-spotlight"
+            / "pos.json"
+        )
+        self._saved_pos: tuple[int, int] | None = self._load_saved_pos()
         self._lost_focus = False     # was active since it was shown, then another window took over
         self._count_chips: dict[str, Gtk.Label] = {}
 
@@ -1099,31 +1109,151 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         except Exception as exc:  # noqa: BLE001 - never break input over a move request
             log("begin_move failed:", exc)
 
-    def recenter(self) -> None:
-        """Snap back to the default spot (Hyprland only; ignored elsewhere)."""
-        if self.layer_shell or not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") \
-                or not GLib.find_program_in_path("hyprctl"):
-            return
-        x = y = None
+    def _hypr_env(self) -> dict[str, str] | None:
+        """Return an env dict with HYPRLAND_INSTANCE_SIGNATURE if running under Hyprland."""
+        if not GLib.find_program_in_path("hyprctl"):
+            return None
+        sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+        if not sig:
+            rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "hypr"
+            try:
+                for p in sorted(rt.iterdir()):
+                    if p.is_dir():
+                        sig = p.name
+                        break
+            except OSError:
+                return None
+        if not sig:
+            return None
+        env = dict(os.environ)
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+        return env
+
+    def _load_saved_pos(self) -> tuple[int, int] | None:
+        try:
+            data = json.loads(self._pos_state_path.read_text())
+            x, y = int(data["x"]), int(data["y"])
+            return (x, y)
+        except Exception:
+            return None
+
+    def _write_saved_pos(self, pos: tuple[int, int] | None) -> None:
+        try:
+            if pos is None:
+                self._pos_state_path.unlink(missing_ok=True)
+                return
+            self._pos_state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._pos_state_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"x": int(pos[0]), "y": int(pos[1])}))
+            tmp.replace(self._pos_state_path)
+        except OSError as exc:
+            log("save pos failed:", exc)
+
+    def _default_pos(self) -> tuple[int, int] | None:
         display, surface = self.get_display(), self.get_surface()
         if display is not None and surface is not None:
             mon = display.get_monitor_at_surface(surface)
             if mon is not None:
                 geo = mon.get_geometry()
-                x = geo.x + max(0, (geo.width - self.get_width()) // 2)
-                y = geo.y + round(geo.height * TOP_FRACTION)
-        if x is not None:
-            lua = f"hl.dsp.window.move({{ x = {x}, y = {y} }})"
-            cmd = (f"hyprctl dispatch '{lua}' >/dev/null 2>&1 || "
-                   f"hyprctl dispatch moveactive exact {x} {y} >/dev/null 2>&1 || "
-                   "hyprctl dispatch centerwindow >/dev/null 2>&1")
+                w = max(GLASS_W, self.get_width())
+                return (geo.x + max(0, (geo.width - w) // 2), geo.y + round(geo.height * TOP_FRACTION))
+        return None
+
+    def _clamp_pos(self, pos: tuple[int, int]) -> tuple[int, int]:
+        x, y = int(pos[0]), int(pos[1])
+        display, surface = self.get_display(), self.get_surface()
+        if display is not None and surface is not None:
+            mon = display.get_monitor_at_surface(surface)
+            if mon is not None:
+                geo = mon.get_geometry()
+                x = max(geo.x + 8, min(x, geo.x + geo.width - 140))
+                y = max(geo.y + 8, min(y, geo.y + geo.height - 96))
+        return (x, y)
+
+    def _move_window_to(self, x: int, y: int) -> None:
+        env = self._hypr_env()
+        if self.layer_shell or env is None:
+            return
+        win_sel = f"class:^{re.escape(APP_ID)}$"
+        lua = f'hl.dsp.window.move({{ window = "{win_sel}", x = {int(x)}, y = {int(y)} }})'
+        cmd = (
+            f"hyprctl dispatch '{lua}' >/dev/null 2>&1 || "
+            f"hyprctl dispatch movewindowpixel 'exact {int(x)} {int(y)},{win_sel}' >/dev/null 2>&1"
+        )
+        try:
+            subprocess.Popen(
+                ["/bin/sh", "-c", cmd],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            log("window move failed:", exc)
+
+    def save_position(self) -> None:
+        """Capture current Hyprland floating coordinates before hiding."""
+        if self.layer_shell or not self.get_visible():
+            return
+        env = self._hypr_env()
+        if env is None:
+            return
+        try:
+            out = subprocess.check_output(
+                ["hyprctl", "clients", "-j"], env=env, timeout=0.35, stderr=subprocess.DEVNULL
+            )
+            for client in json.loads(out):
+                if client.get("class") == APP_ID:
+                    at = client.get("at")
+                    if isinstance(at, list) and len(at) == 2:
+                        pos = (int(at[0]), int(at[1]))
+                        if pos != self._saved_pos:
+                            self._saved_pos = pos
+                            self._write_saved_pos(pos)
+                    break
+        except Exception:
+            pass
+
+    def restore_position(self) -> None:
+        """Restore the last dragged position (or default top-center) when mapped on Hyprland."""
+        if self.layer_shell or self._hypr_env() is None:
+            return
+        if self._restore_pos_id:
+            GLib.source_remove(self._restore_pos_id)
+            self._restore_pos_id = 0
+
+        def apply_now() -> bool:
+            if not self.get_visible() or time.monotonic() - self._moved_at < 0.8:
+                return GLib.SOURCE_REMOVE
+            target = self._clamp_pos(self._saved_pos) if self._saved_pos is not None else self._default_pos()
+            if target is not None:
+                self._move_window_to(target[0], target[1])
+            return GLib.SOURCE_REMOVE
+
+        def retry_once() -> bool:
+            self._restore_pos_id = 0
+            return apply_now()
+
+        GLib.idle_add(apply_now)
+        self._restore_pos_id = GLib.timeout_add(45, retry_once)
+
+    def recenter(self) -> None:
+        """Clear saved drag position and snap back to default top-center (Hyprland only)."""
+        self._saved_pos = None
+        self._write_saved_pos(None)
+        env = self._hypr_env()
+        if self.layer_shell or env is None:
+            return
+        pos = self._default_pos()
+        if pos is not None:
+            self._move_window_to(pos[0], pos[1])
         else:
             cmd = ("hyprctl dispatch 'hl.dsp.window.center()' >/dev/null 2>&1 || "
                    "hyprctl dispatch centerwindow >/dev/null 2>&1")
-        try:
-            GLib.spawn_async(["/bin/sh", "-c", cmd], flags=GLib.SpawnFlags.SEARCH_PATH)
-        except GLib.Error as exc:
-            log("re-centre failed:", exc.message)
+            try:
+                subprocess.Popen(["/bin/sh", "-c", cmd], env=env,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError as exc:
+                log("re-centre failed:", exc)
 
     # ---- focus: hide when another window takes over (floating mode) -------
 
@@ -1828,6 +1958,18 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._syncing = False
         self._kick_resize(0.05 if not animate else 0.34)
 
+    def _entry_has_focus(self) -> bool:
+        """True when the search Gtk.Entry (or its internal Gtk.Text child) has keyboard focus."""
+        fw = self.get_focus()
+        return fw is not None and (fw is self.entry or fw.is_ancestor(self.entry))
+
+    def _focus_entry(self, select_all: bool = False) -> None:
+        """Focus the search entry without selecting and clobbering typed text."""
+        if not self._entry_has_focus():
+            self.entry.grab_focus()
+        if not select_all:
+            self.entry.set_position(-1)
+
     def set_panel(self, panel: str) -> None:
         panel = "studio" if panel == "studio" else "spotlight"
         if panel == self.panel:
@@ -1836,7 +1978,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._sync_layout()
         if panel == "studio":
             self.refresh_status()
-        self.entry.grab_focus()
+        self._focus_entry()
 
     def _on_chip_toggled(self, btn) -> None:
         if self._syncing:
@@ -1847,6 +1989,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
     def _on_query_changed(self, _entry) -> None:
         self.query = self.entry.get_text()
+        self._activate_on_results = None
         has_text = bool(self.query.strip())
         self.clear_btn.set_visible(bool(self.query))
         if self._resetting:
@@ -1862,7 +2005,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
     def clear_query(self) -> None:
         self.entry.set_text("")
-        self.entry.grab_focus()
+        self._focus_entry()
 
     def set_category(self, key: str, browse=True) -> None:
         if key not in CATEGORY_KEYS:
@@ -1880,7 +2023,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
     def browse_category(self, key: str) -> None:
         self.set_category(key)
-        self.entry.grab_focus()
+        self._focus_entry()
 
     def cycle_category(self, delta: int) -> None:
         idx = CATEGORY_KEYS.index(self.category)
@@ -1895,7 +2038,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self.browse = True
         self._sync_layout()
         self._schedule_search(immediate=True)
-        self.entry.grab_focus()
+        self._focus_entry()
 
     # ---- search ----------------------------------------------------------
 
@@ -1972,6 +2115,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self.badge.set_visible(True)
 
     def _show_results(self, results, query, category, mode) -> None:
+        self._results_query = query
         self.results = results
         self.listbox.remove_all()
         for r in results:
@@ -1984,7 +2128,13 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             first = self.listbox.get_row_at_index(0)
             self.listbox.select_row(first)
             self.scroller.get_vadjustment().set_value(0)
+            if self._activate_on_results is not None:
+                want_q, reveal = self._activate_on_results
+                self._activate_on_results = None
+                if want_q == query:
+                    self.activate_result(results[0], reveal=reveal)
         else:
+            self._activate_on_results = None
             cat_name = CATEGORY_NAME.get(category, "items").lower() if category != "all" else "anything"
             if query:
                 self.list_empty_title.set_text(f"No {cat_name if category != 'all' else 'results'} for “{query}”")
@@ -2647,7 +2797,12 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             return True
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter):
             if self.browse:
-                self.activate_result(self._current(), reveal=ctrl)
+                q = self.query.strip()
+                if self._debounce_id or (q and self._results_query != q):
+                    self._activate_on_results = (q, ctrl)
+                    self._schedule_search(immediate=True)
+                else:
+                    self.activate_result(self._current(), reveal=ctrl)
             return True
         if keyval == Gdk.KEY_ISO_Left_Tab or (keyval == Gdk.KEY_Tab and shift):
             self.cycle_category(-1)
@@ -2661,8 +2816,8 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         if alt and Gdk.KEY_1 <= keyval < Gdk.KEY_1 + len(CATEGORY_KEYS):
             self.set_category(CATEGORY_KEYS[keyval - Gdk.KEY_1])
             return True
-        if not self.entry.has_focus() and not ctrl and not alt and Gdk.keyval_to_unicode(keyval):
-            self.entry.grab_focus()  # stray focus: let typing land in the search field
+        if not self._entry_has_focus() and not ctrl and not alt and Gdk.keyval_to_unicode(keyval):
+            self._focus_entry()  # stray focus: let typing land in the search field
         return False
 
     def escape(self) -> None:
@@ -2697,6 +2852,8 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self.entry.set_text("")
         self._resetting = False
         self.results = []
+        self._results_query = ""
+        self._activate_on_results = None
         self.listbox.remove_all()
         self.badge.set_visible(False)
         self.banner.set_visible(False)
@@ -3032,14 +3189,16 @@ class AneSpotlightApp(_AppBase):
         if category:
             win.set_category(category)
         win.present()
-        win.entry.grab_focus()
+        win._focus_entry()
         if not was_visible:
+            win.restore_position()
             win.play_appear()
             win.refresh_status()
 
     def conceal(self) -> None:
         """Hide without resetting state or quitting (used around the file dialog)."""
         if self.window is not None:
+            self.window.save_position()
             self.window.stop_status()
             self.window.set_visible(False)
 
@@ -3047,6 +3206,7 @@ class AneSpotlightApp(_AppBase):
         win = self.window
         if win is None:
             return
+        win.save_position()
         win.stop_status()
         win.set_visible(False)
         if self.daemon_mode:
@@ -3066,15 +3226,16 @@ class AneSpotlightApp(_AppBase):
             elif not win.layer_shell and win._lost_focus and not win.is_active() and not win._dialog_open:
                 win._lost_focus = False
                 win.present()  # visible behind another window (Studio, --no-autohide): bring it back
-                if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and GLib.find_program_in_path("hyprctl"):
+                env = win._hypr_env()
+                if env is not None:
                     try:
-                        GLib.spawn_async(
+                        subprocess.Popen(
                             ["hyprctl", "dispatch", "focuswindow", f"class:^{re.escape(APP_ID)}$"],
-                            flags=GLib.SpawnFlags.SEARCH_PATH,
+                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         )
-                    except GLib.Error:
+                    except OSError:
                         pass
-                win.entry.grab_focus()
+                win._focus_entry()
             else:
                 self.dismiss()
         else:
