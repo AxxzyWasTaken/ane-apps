@@ -43,20 +43,20 @@ APP_ID = "org.aurora.AneSpotlight"
 APP_NAME = "ANE Spotlight"
 LAYER_NAMESPACE = "ane-spotlight"
 
-GLASS_W = 660            # one width for the idle pill, results, Apps and Studio: the surface only ever
-                         # grows downwards, so Hyprland's blur / rounding and the saved drag position
-                         # stay exact (no sideways jump when the pill expands)
+GLASS_W = 580            # one width for the idle pill, results, Apps and Studio: compact 580 px capsule
+                         # that only ever grows downwards, so Hyprland's blur / rounding and the saved
+                         # drag position stay exact (no sideways jump when the pill expands)
 SHADOW_X = 18            # transparent margin for the drop shadow (layer-shell mode only;
 SHADOW_TOP = 6           # a floating window is exactly the glass, so the compositor's
 SHADOW_BOTTOM = 30       # blur and rounding line up with it)
 TOP_MARGIN = 120         # layer-shell: glass top edge distance from the monitor top
 TOP_FRACTION = 0.16      # floating: re-centre puts the glass top at 16 % of the monitor height
-SEARCH_H = 56            # idle capsule height: with border-radius 28 (Hyprland rounding = 28) the ends
-                         # are exact semicircles, and the expanded card keeps the same 28 px corners
+SEARCH_H = 64            # plump idle capsule height: with border-radius 32 (Hyprland rounding = 32) the ends
+                         # are exact semicircles, and the expanded card keeps the same 32 px corners
 ROW_ICON = 34            # result row icon / thumbnail box
 RESULTS_MAX_H = 412      # the results list grows with its rows up to this, then scrolls
 PREVIEW_H = 396          # results body height while the on-demand Quick Look pane is open
-PREVIEW_W = 336          # Quick Look pane width (the list keeps the rest of the card)
+PREVIEW_W = 296          # Quick Look pane width (the list keeps the rest of the card)
 APPS_MAX_H = 468         # Apps grid scroller cap (glass ~530 px)
 APPS_COLS = 5
 APPS_PAD_X = 12          # side padding of .ane-apps-content in style.css
@@ -280,7 +280,7 @@ FALLBACK_CSS = """
 @define-color ane_text_shadow rgba(0,0,0,0.28);
 window.ane-window { background: none; background-color: transparent; }
 .ane-glass { background-color: alpha(@ane_bg, 0.62); border: 1px solid alpha(@ane_rim, 0.26);
-  border-radius: 28px; color: @ane_fg; box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.30); }
+  border-radius: 32px; color: @ane_fg; box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.30); }
 text.ane-search-entry { font-size: 22px; background: none; }
 .dim, .ane-row-sub, .ane-card-sub, .ane-section-title { color: @ane_muted; }
 list.ane-results { background: none; }
@@ -1336,14 +1336,17 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._moved_at = 0.0         # last compositor move (focus may blink meanwhile)
         self._autohide_id = 0
         self._restore_pos_id = 0
+        self._restore_pos_id2 = 0
         self._results_query = ""
         self._activate_on_results: tuple[str, bool] | None = None
-        self._pos_state_path = (
-            Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
-            / "ane-spotlight"
-            / "pos.json"
-        )
+        state_dir = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")) / "ane-spotlight"
+        self._pos_state_path = state_dir / "pos.json"
+        self._prefs_path = state_dir / "prefs.json"
         self._saved_pos: tuple[int, int] | None = self._load_saved_pos()
+        prefs = self._load_prefs()
+        self._preferred_panel: str = prefs["panel"]
+        self._expanded_sections: set[str] = set(prefs["expanded_sections"])
+        self.panel = self._preferred_panel
         self._lost_focus = False     # was active since it was shown, then another window took over
         self.ql_open = False         # on-demand Quick Look pane beside the results
         self._sel_row: ResultRow | None = None
@@ -1570,12 +1573,36 @@ class SpotlightWindow(Gtk.ApplicationWindow):
                 y = max(geo.y + 8, min(y, geo.y + geo.height - 96))
         return (x, y)
 
+    def _load_prefs(self) -> dict:
+        try:
+            data = json.loads(self._prefs_path.read_text())
+            panel = data.get("panel")
+            if panel not in ("spotlight", "apps"):
+                panel = "spotlight"
+            expanded = [str(k) for k in data.get("expanded_sections") or () if isinstance(k, str)]
+            return {"panel": panel, "expanded_sections": expanded}
+        except Exception:
+            return {"panel": "spotlight", "expanded_sections": []}
+
+    def _save_prefs(self) -> None:
+        try:
+            self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._prefs_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({
+                "panel": self._preferred_panel,
+                "expanded_sections": sorted(self._expanded_sections),
+            }))
+            tmp.replace(self._prefs_path)
+        except OSError as exc:
+            log("save prefs failed:", exc)
+
     def _move_window_to(self, x: int, y: int) -> None:
         env = self._hypr_env()
         if self.layer_shell or env is None:
             return
         win_sel = f"class:^{re.escape(APP_ID)}$"
-        lua = f'hl.dsp.window.move({{ window = "{win_sel}", x = {int(x)}, y = {int(y)} }})'
+        win_sel_lua = win_sel.replace("\\", "\\\\")
+        lua = f'hl.dsp.window.move({{ window = "{win_sel_lua}", x = {int(x)}, y = {int(y)} }})'
         cmd = (
             f"hyprctl dispatch '{lua}' >/dev/null 2>&1 || "
             f"hyprctl dispatch movewindowpixel 'exact {int(x)} {int(y)},{win_sel}' >/dev/null 2>&1"
@@ -1617,9 +1644,11 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         """Restore the last dragged position (or default top-center) when mapped on Hyprland."""
         if self.layer_shell or self._hypr_env() is None:
             return
-        if self._restore_pos_id:
-            GLib.source_remove(self._restore_pos_id)
-            self._restore_pos_id = 0
+        for attr in ("_restore_pos_id", "_restore_pos_id2"):
+            sid = getattr(self, attr, 0)
+            if sid:
+                GLib.source_remove(sid)
+                setattr(self, attr, 0)
 
         def apply_now() -> bool:
             if not self.get_visible() or time.monotonic() - self._moved_at < 0.8:
@@ -1629,12 +1658,17 @@ class SpotlightWindow(Gtk.ApplicationWindow):
                 self._move_window_to(target[0], target[1])
             return GLib.SOURCE_REMOVE
 
-        def retry_once() -> bool:
+        def retry1() -> bool:
             self._restore_pos_id = 0
             return apply_now()
 
+        def retry2() -> bool:
+            self._restore_pos_id2 = 0
+            return apply_now()
+
         GLib.idle_add(apply_now)
-        self._restore_pos_id = GLib.timeout_add(45, retry_once)
+        self._restore_pos_id = GLib.timeout_add(30, retry1)
+        self._restore_pos_id2 = GLib.timeout_add(95, retry2)
 
     def recenter(self) -> None:
         """Clear saved drag position and snap back to default top-center (Hyprland only)."""
@@ -2189,9 +2223,10 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         head = Gtk.Box()
         head.add_css_class("ane-section-head")
         head.append(label(title, ("ane-section-title",), hexpand=True, valign=Gtk.Align.CENTER))
+        want_expanded = (not collapsible) or (key in self._expanded_sections)
         sec = {"key": key, "title": title, "entries": entries, "box": box, "sep": sep, "more": more,
-               "expanded": not collapsible, "collapsible": collapsible, "rev": None}
-        toggle = button(more, css=("ane-link-btn",), cb=lambda: self._toggle_section(sec))
+               "expanded": want_expanded, "collapsible": collapsible, "rev": None}
+        toggle = button("Show Less" if want_expanded else more, css=("ane-link-btn",), cb=lambda: self._toggle_section(sec))
         toggle.set_valign(Gtk.Align.CENTER)
         toggle.set_visible(collapsible and len(entries) > APPS_COLS)
         head.append(toggle)
@@ -2204,6 +2239,8 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             grid, sec["rest"] = self._tile_grid(entries[APPS_COLS:])
             rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN, transition_duration=220)
             rev.set_child(grid)
+            if want_expanded:
+                self._set_revealed(rev, True, False)
             rev.connect("notify::child-revealed", lambda *_: self._kick_resize(0.05))
             box.append(rev)
             sec["rev"] = rev
@@ -2242,6 +2279,11 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         if sec["rev"] is None:
             return
         sec["expanded"] = not sec["expanded"]
+        if sec["expanded"]:
+            self._expanded_sections.add(sec["key"])
+        else:
+            self._expanded_sections.discard(sec["key"])
+        self._save_prefs()
         sec["rev"].set_reveal_child(sec["expanded"])
         sec["toggle"].set_label("Show Less" if sec["expanded"] else sec["more"])
         if not sec["expanded"] and self._app_sel in sec["rest"]:
@@ -2649,6 +2691,9 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
     def set_panel(self, panel: str, animate: bool = True) -> None:
         panel = panel if panel in PANELS else "spotlight"
+        if panel in ("spotlight", "apps") and panel != self._preferred_panel:
+            self._preferred_panel = panel
+            self._save_prefs()
         if panel == self.panel:
             return
         prev = self.panel
@@ -3621,12 +3666,12 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         if self.ql_open:
             self.close_quicklook()
         elif self.panel == "studio":
-            self.set_panel("spotlight")
+            self.set_panel(self._preferred_panel)
         elif self.panel == "apps":
             if self.query:
                 self.clear_query()  # back to the full grouped grid
             else:
-                self.set_panel("spotlight")
+                self.app.dismiss()  # stay in Apps mode for next open (Ctrl+1 switches back to capsule)
         elif self.query:
             self.clear_query()
         elif self.browse:
@@ -3647,7 +3692,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._select_filter("all")
         self.category = "all"
         self.browse = False
-        self.panel = "spotlight"
+        self.panel = self._preferred_panel
         self.close_quicklook(animate=False)
         self._resetting = True
         self.entry.set_text("")
@@ -3661,18 +3706,22 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self.banner.set_visible(False)
         self.preview_stack.set_visible_child_name("none")
         self.toast_rev.set_reveal_child(False)
-        # Apps grid: back to the grouped view, every section folded to one row.
+        # Apps grid: clear transient search filter, preserve user's expanded sections.
         if self._filter_section is not None:
             self.apps_content.remove(self._filter_section["box"])
             self._filter_section = None
         self._apps_select(None)
         self._apps_nav = False
+        if self.panel == "apps":
+            self._ensure_apps_built()
+            self._refresh_suggestions()
         for sec in self._app_sections:
             sec["box"].set_visible(True)
-            if sec["expanded"] and sec["rev"] is not None:
-                sec["expanded"] = False
-                self._set_revealed(sec["rev"], False, False)
-                sec["toggle"].set_label(sec["more"])
+            want_exp = (not sec["collapsible"]) or (sec["key"] in self._expanded_sections)
+            if sec["rev"] is not None and sec["expanded"] != want_exp:
+                sec["expanded"] = want_exp
+                self._set_revealed(sec["rev"], want_exp, False)
+                sec["toggle"].set_label("Show Less" if want_exp else sec["more"])
         self.apps_empty.set_visible(False)
         self.apps_scroller.get_vadjustment().set_value(0)
         self._app_rows = self._compute_app_rows()
