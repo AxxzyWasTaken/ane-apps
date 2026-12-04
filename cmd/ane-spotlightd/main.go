@@ -99,6 +99,11 @@ type Daemon struct {
 	indexDone      int
 	indexTotal     int
 	currentFile    string
+	lastUsed       time.Time
+	gamePaused     bool
+	clipStarting   bool
+	pendingMu      sync.Mutex
+	pendingPaths   map[string]bool
 	reindexCh      chan struct{}
 	fileEventCh    chan string
 }
@@ -113,9 +118,143 @@ func newDaemon(home, clipstralURL, sockPath, dataDir, thumbDir string) *Daemon {
 		httpClient:   &http.Client{Timeout: 60 * time.Second},
 		items:        make(map[string]*IndexItem),
 		queryCache:   make(map[string][]float32),
+		pendingPaths: make(map[string]bool),
 		reindexCh:    make(chan struct{}, 2),
 		fileEventCh:  make(chan string, 512),
 	}
+}
+
+// isGameRunning scans /proc/*/comm (and cmdline for Proton/FEX/Sober/Steam games)
+// so Clipstral NEVER touches Vulkan GPU or H16 ANE while a game is running.
+func isGameRunning() bool {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if len(name) == 0 || name[0] < '0' || name[0] > '9' {
+			continue
+		}
+		commB, err := os.ReadFile(filepath.Join("/proc", name, "comm"))
+		if err != nil {
+			continue
+		}
+		comm := strings.ToLower(strings.TrimSpace(string(commB)))
+		switch comm {
+		case "fexinterpreter", "wine64-preload", "wine-preloader", "wineserver",
+			"sober", "gamescope", "cs2", "scpsl.exe", "reaper", "lutris-wrapper":
+			return true
+		}
+		if strings.HasSuffix(comm, ".exe") {
+			return true
+		}
+		if comm == "java" {
+			if cmdB, err := os.ReadFile(filepath.Join("/proc", name, "cmdline")); err == nil {
+				cmdL := strings.ToLower(string(cmdB))
+				if strings.Contains(cmdL, "minecraft") || strings.Contains(cmdL, "lwjgl") || strings.Contains(cmdL, "prismlauncher") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (d *Daemon) touchClipstral() {
+	d.stateMu.Lock()
+	d.lastUsed = time.Now()
+	d.stateMu.Unlock()
+}
+
+func (d *Daemon) stopClipstral(reason string) {
+	if !unitActive("ane-clipstral.service") {
+		d.stateMu.Lock()
+		d.clipstralReady = false
+		d.stateMu.Unlock()
+		return
+	}
+	log.Printf("ane-spotlightd: stopping ane-clipstral.service (%s)", reason)
+	_ = exec.Command("systemctl", "--user", "stop", "ane-clipstral.service").Run()
+	d.stateMu.Lock()
+	d.clipstralReady = false
+	d.stateMu.Unlock()
+}
+
+// ensureClipstralAsync starts ane-clipstral.service on demand when no game is running.
+func (d *Daemon) ensureClipstralAsync() {
+	if isGameRunning() {
+		d.stateMu.Lock()
+		d.gamePaused = true
+		d.stateMu.Unlock()
+		return
+	}
+	d.touchClipstral()
+	d.stateMu.Lock()
+	if d.clipstralReady || d.clipStarting {
+		d.stateMu.Unlock()
+		return
+	}
+	d.clipStarting = true
+	d.stateMu.Unlock()
+
+	go func() {
+		defer func() {
+			d.stateMu.Lock()
+			d.clipStarting = false
+			d.stateMu.Unlock()
+		}()
+		if isGameRunning() {
+			return
+		}
+		if !unitActive("ane-clipstral.service") {
+			log.Printf("ane-spotlightd: starting ane-clipstral.service on demand")
+			if err := exec.Command("systemctl", "--user", "start", "ane-clipstral.service").Run(); err != nil {
+				log.Printf("ane-spotlightd: start ane-clipstral failed: %v", err)
+				return
+			}
+		}
+		for i := 0; i < 20; i++ {
+			if isGameRunning() {
+				d.stopClipstral("game started during warmup")
+				return
+			}
+			if d.checkClipstralHealth() {
+				d.touchClipstral()
+				return
+			}
+			time.Sleep(1 * time.Second)
+		}
+	}()
+}
+
+// ensureClipstralSync waits up to maxWait for on-demand Clipstral startup (aborts if game starts).
+func (d *Daemon) ensureClipstralSync(maxWait time.Duration) bool {
+	if isGameRunning() {
+		d.stopClipstral("game active")
+		return false
+	}
+	d.touchClipstral()
+	if d.checkClipstralHealth() {
+		return true
+	}
+	d.ensureClipstralAsync()
+	deadline := time.Now().Add(maxWait)
+	for time.Now().Before(deadline) {
+		if isGameRunning() {
+			d.stopClipstral("game started")
+			return false
+		}
+		if d.checkClipstralHealth() {
+			d.touchClipstral()
+			return true
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return false
 }
 
 // --- FP16 helpers for compact persistent index ---
@@ -393,6 +532,19 @@ func (d *Daemon) embedQuery(q string) ([]float32, bool) {
 		return v, true
 	}
 	d.mu.RUnlock()
+
+	if isGameRunning() {
+		return nil, false
+	}
+	d.touchClipstral()
+	d.stateMu.RLock()
+	ready := d.clipstralReady
+	d.stateMu.RUnlock()
+	if !ready {
+		// Kick off on-demand warmup in background; serve instant fuzzy search right now!
+		d.ensureClipstralAsync()
+		return nil, false
+	}
 
 	vecs, err := d.embedTexts([]string{q})
 	if err != nil || len(vecs) == 0 || len(vecs[0]) != embedDim {
@@ -925,14 +1077,12 @@ func (d *Daemon) scanAll() {
 		return
 	}
 
-	// Wait briefly for Clipstral server if still starting
-	for i := 0; i < 30; i++ {
-		if d.checkClipstralHealth() {
-			break
-		}
-		time.Sleep(1 * time.Second)
+	if isGameRunning() {
+		log.Printf("ane-spotlightd: game active; deferring %d Clipstral embeddings until idle", len(toEmbed))
+		return
 	}
-	if !d.checkClipstralHealth() {
+
+	if !d.ensureClipstralSync(25 * time.Second) {
 		log.Printf("ane-spotlightd: Clipstral not ready yet; %d items searchable lexically", len(discovered))
 		return
 	}
@@ -959,6 +1109,13 @@ func (d *Daemon) scanAll() {
 	// Batch-embed apps/docs/files in chunks of 16
 	const batchSz = 16
 	for i := 0; i < len(textBatch); i += batchSz {
+		if isGameRunning() {
+			log.Printf("ane-spotlightd: game detected mid-index; pausing Clipstral immediately")
+			d.stopClipstral("game started mid-index")
+			_ = d.saveIndex()
+			return
+		}
+		d.touchClipstral()
 		end := i + batchSz
 		if end > len(textBatch) {
 			end = len(textBatch)
@@ -993,6 +1150,13 @@ func (d *Daemon) scanAll() {
 
 	// Embed images & videos individually (with thumbnail caching)
 	for idx, it := range mediaItems {
+		if isGameRunning() {
+			log.Printf("ane-spotlightd: game detected mid-media-index; pausing Clipstral immediately")
+			d.stopClipstral("game started mid-index")
+			_ = d.saveIndex()
+			return
+		}
+		d.touchClipstral()
 		d.stateMu.Lock()
 		d.currentFile = it.Title
 		d.stateMu.Unlock()
@@ -1077,7 +1241,13 @@ func (d *Daemon) indexSinglePath(path string) {
 	d.items[it.ID] = it
 	d.mu.Unlock()
 
-	if !d.checkClipstralHealth() {
+	if isGameRunning() {
+		d.pendingMu.Lock()
+		d.pendingPaths[path] = true
+		d.pendingMu.Unlock()
+		return
+	}
+	if !d.ensureClipstralSync(20 * time.Second) {
 		return
 	}
 	switch it.Category {
@@ -1375,6 +1545,14 @@ func (d *Daemon) handleStatus() map[string]any {
 	cur := d.currentFile
 	d.stateMu.RUnlock()
 
+	gameActive := isGameRunning()
+	backendStr := "H16 ANE + G17P Vulkan (standby)"
+	if gameActive {
+		backendStr = "Paused while gaming (safe mode)"
+	} else if ready {
+		backendStr = "H16 ANE + G17P Vulkan"
+	}
+
 	prog := 1.0
 	if indexing && todo > 0 {
 		prog = float64(done) / float64(todo)
@@ -1385,7 +1563,7 @@ func (d *Daemon) handleStatus() map[string]any {
 		"ok": true,
 		"clipstral": map[string]any{
 			"ready":   ready,
-			"backend": "H16 ANE + G17P Vulkan",
+			"backend": backendStr,
 			"model":   "Mistral-Multimodal-Embed-1B",
 		},
 		"index": map[string]any{
@@ -1560,21 +1738,56 @@ func main() {
 	_ = os.Chmod(*sockPath, 0o600)
 	log.Printf("ane-spotlightd listening on %s (clipstral=%s)", *sockPath, *clipstralURL)
 
-	// Background health + initial scan + reindex loop
+	// Background health, game-safe guard, auto-idle-unload (3m), & incremental loop
 	go func() {
 		d.scanAll()
-		ticker := time.NewTicker(15 * time.Second)
+		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-d.reindexCh:
 				d.scanAll()
 			case p := <-d.fileEventCh:
-				// Debounce bursts slightly
 				time.Sleep(150 * time.Millisecond)
 				d.indexSinglePath(p)
 			case <-ticker.C:
-				d.checkClipstralHealth()
+				if isGameRunning() {
+					d.stateMu.Lock()
+					d.gamePaused = true
+					d.stateMu.Unlock()
+					d.stopClipstral("game detected")
+					continue
+				}
+				d.stateMu.Lock()
+				wasPaused := d.gamePaused
+				d.gamePaused = false
+				last := d.lastUsed
+				busy := d.indexing
+				d.stateMu.Unlock()
+
+				// Drain queued inotify updates once game exits
+				if wasPaused {
+					d.pendingMu.Lock()
+					pending := make([]string, 0, len(d.pendingPaths))
+					for p := range d.pendingPaths {
+						pending = append(pending, p)
+					}
+					d.pendingPaths = make(map[string]bool)
+					d.pendingMu.Unlock()
+					for _, p := range pending {
+						if isGameRunning() {
+							break
+						}
+						d.indexSinglePath(p)
+					}
+				}
+
+				// Auto-unload Clipstral after 3 minutes idle to free 1.75 GB GPU RAM & 126 ANE programs
+				if !busy && !last.IsZero() && time.Since(last) > 3*time.Minute {
+					d.stopClipstral("idle timeout (3m)")
+				} else if unitActive("ane-clipstral.service") {
+					d.checkClipstralHealth()
+				}
 			}
 		}
 	}()
