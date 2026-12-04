@@ -68,7 +68,8 @@ window.ane-window.background {
     0 18px 40px -12px @ane_shadow,
     0 2px 8px 0 alpha(@ane_shadow, 0.40);
   color: @ane_fg;
-  font-family: "SF Pro Text", "Inter", "Inter Variable", "Cantarell", sans-serif;
+  font-family: "Inter", "Inter Variable", "Adwaita Sans", sans-serif;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11", "ss01";
   font-size: 13px;
 }
 
@@ -110,7 +111,7 @@ label { color: inherit; }
 .dim { color: @ane_muted; }
 
 .mono {
-  font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", "Cascadia Code", monospace;
+  font-family: "Adwaita Mono", "CaskaydiaCove Nerd Font Propo", "JetBrains Mono", monospace;
 }
 
 /* Inset hairline under the search bar (as in macOS 26) and between Apps sections. */
@@ -144,9 +145,11 @@ text.ane-search-entry {
   outline: none;
   color: @ane_fg;
   caret-color: @ane_fg;
+  font-family: "Inter Display", "Inter", "Inter Variable", "Adwaita Sans", sans-serif;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11", "ss01";
   font-size: 21px;
   font-weight: 400;
-  letter-spacing: -0.2px;
+  letter-spacing: -0.25px;
   padding: 0;
 }
 
@@ -267,7 +270,7 @@ button.ane-btn.ane-hero-btn {
 }
 
 .ane-btn-kbd {
-  font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", monospace;
+  font-family: "Adwaita Mono", "CaskaydiaCove Nerd Font Propo", "JetBrains Mono", monospace;
   font-size: 11px;
   font-weight: 700;
   min-height: 17px;
@@ -335,7 +338,7 @@ button.ane-filter:checked {
 
 /* ANE latency: a whisper at the end of the filter line. */
 .ane-badge {
-  font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", monospace;
+  font-family: "Adwaita Mono", "CaskaydiaCove Nerd Font Propo", "JetBrains Mono", monospace;
   font-feature-settings: "tnum";
   font-size: 10px;
   font-weight: 600;
@@ -533,7 +536,7 @@ button.ane-enter-pill .ane-btn-kbd {
 }
 
 .ane-media-badge {
-  font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", monospace;
+  font-family: "Adwaita Mono", "CaskaydiaCove Nerd Font Propo", "JetBrains Mono", monospace;
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.5px;
@@ -574,7 +577,7 @@ button.ane-enter-pill .ane-btn-kbd {
 }
 
 .ane-snippet label {
-  font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", monospace;
+  font-family: "Adwaita Mono", "CaskaydiaCove Nerd Font Propo", "JetBrains Mono", monospace;
   font-size: 11.5px;
   color: alpha(@ane_fg, 0.88);
   padding: 10px 12px;
@@ -588,7 +591,7 @@ button.ane-enter-pill .ane-btn-kbd {
 }
 
 .ane-match {
-  font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", monospace;
+  font-family: "Adwaita Mono", "CaskaydiaCove Nerd Font Propo", "JetBrains Mono", monospace;
   font-size: 10px;
   font-weight: 600;
   color: alpha(@ane_fg, 0.7);
@@ -648,7 +651,7 @@ button.ane-enter-pill .ane-btn-kbd {
 }
 
 .ane-kbd {
-  font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", monospace;
+  font-family: "Adwaita Mono", "CaskaydiaCove Nerd Font Propo", "JetBrains Mono", monospace;
   font-size: 10.5px;
   font-weight: 600;
   color: alpha(@ane_fg, 0.85);
@@ -761,7 +764,7 @@ button.ane-tile:hover {
 }
 
 .ane-tile-num {
-  font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", monospace;
+  font-family: "Adwaita Mono", "CaskaydiaCove Nerd Font Propo", "JetBrains Mono", monospace;
   font-size: 16px;
   font-weight: 600;
   color: @ane_fg;

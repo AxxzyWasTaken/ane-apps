@@ -2549,8 +2549,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
     def launch_app(self, entry: AppEntry) -> None:
         self.app.app_history.record(entry.id)
-        self.app.open_result(entry.to_result(), False)
-        self.app.dismiss()
+        self.app.open_after_dismiss(entry.to_result(), False)
 
     def toggle_apps(self) -> None:
         self.set_panel("spotlight" if self.panel == "apps" else "apps")
@@ -3270,8 +3269,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             reveal = False
         if r.category == "apps":
             self.app.app_history.record(r.id)
-        self.app.open_result(r, reveal)
-        self.app.dismiss()
+        self.app.open_after_dismiss(r, reveal)
 
     def _set_clipboard(self, text: str) -> None:
         display = Gdk.Display.get_default()
@@ -3309,8 +3307,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
     def run_command(self, cid: str, title: str, cmd: str) -> None:
         """Run an Omarchy action through the daemon (frecency), local exec fallback."""
-        self.app.open_result(Result(id=cid, title=title, category="commands", exec=cmd), False)
-        self.app.dismiss()
+        self.app.open_after_dismiss(Result(id=cid, title=title, category="commands", exec=cmd), False)
 
     def run_media_action(self, action: str, btn: Gtk.Button | None = None) -> None:
         """2x ANE upscale / ANE background blur on the selected image (from the
@@ -4062,6 +4059,33 @@ class AneSpotlightApp(_AppBase):
             self.quit()
 
     # ---- opening things -----------------------------------------------------
+
+    _CAPTURE_KEYWORDS = (
+        "omasnap", "screenshot", "screenrecord", "capture", "grim",
+        "slurp", "hyprshot", "flameshot", "spectacle", "colorpicker", "hyprpicker",
+    )
+
+    def open_after_dismiss(self, r: Result, reveal: bool = False) -> None:
+        """Hide Spotlight first and flush the Wayland display before launching, so
+        screenshot / screen-freeze tools (omasnap, hyprshot, etc.) never capture the HUD."""
+        hay = f"{r.id} {r.title} {r.exec} {r.path}".lower()
+        delay_ms = 180 if any(k in hay for k in self._CAPTURE_KEYWORDS) else 25
+        self._busy += 1
+        self.dismiss()
+        display = Gdk.Display.get_default()
+        if display is not None:
+            try:
+                display.flush()
+            except Exception:
+                pass
+
+        def launch() -> bool:
+            self._busy = max(0, self._busy - 1)
+            self.open_result(r, reveal)
+            self._maybe_quit()
+            return GLib.SOURCE_REMOVE
+
+        GLib.timeout_add(delay_ms, launch)
 
     def open_result(self, r: Result, reveal: bool) -> None:
         action = "reveal" if reveal else "open"
