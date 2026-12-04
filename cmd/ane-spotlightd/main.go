@@ -3235,7 +3235,17 @@ func (d *Daemon) sessionEnv() []string {
 }
 
 func (d *Daemon) startDetached(name string, args ...string) error {
-	cmd := exec.Command(name, args...)
+	// Launch user apps and commands in their own transient app.slice scope so
+	// restarting ane-spotlightd.service never kills apps launched from Spotlight.
+	launchName := name
+	launchArgs := args
+	if !d.disableSystemctl {
+		if sr, err := exec.LookPath("systemd-run"); err == nil {
+			launchName = sr
+			launchArgs = append([]string{"--user", "--scope", "--quiet", "--collect", "--slice=app.slice", "--", name}, args...)
+		}
+	}
+	cmd := exec.Command(launchName, launchArgs...)
 	cmd.Env = d.sessionEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
