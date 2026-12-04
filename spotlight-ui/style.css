@@ -46,7 +46,7 @@ window.ane-window.background {
 }
 
 .ane-glass {
-  background-color: alpha(@ane_bg, 0.40);
+  background-color: alpha(@ane_bg, 0.62);
   background-image:
     /* diagonal specular sheen, light from the top-left */
     linear-gradient(162deg,
