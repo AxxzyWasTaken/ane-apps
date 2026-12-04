@@ -7,7 +7,12 @@ given directories, answers calculator / unit / base conversions ("calc") and
 URLs or g/yt/gh/wiki web shortcuts ("web"), fakes index progress, and "runs"
 upscale / bg_blur by copying the input file.
 
-    dev/mock-ane-daemon.py [--socket PATH] [--warmup SECONDS] [DIR ...]
+    dev/mock-ane-daemon.py [--socket PATH] [--warmup SECONDS] [--frecent ID,ID] [DIR ...]
+
+Apps come from $XDG_DATA_HOME and $XDG_DATA_DIRS like the real daemon; launches
+(action open) are counted as frecency, and an empty "apps" query returns the
+frequent ones first (match_reason "Frequent"), which feeds the Apps grid's
+Suggestions row. --frecent seeds that list.
 """
 
 import argparse
@@ -40,11 +45,21 @@ def category_for(path: Path) -> str:
     return "files"
 
 
+def app_dirs():
+    home = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    dirs = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    return [os.path.join(d, "applications") for d in [home] + dirs.split(":") if d]
+
+
 def load_apps():
     apps = []
-    for d in ("/usr/share/applications", os.path.expanduser("~/.local/share/applications")):
+    seen = set()
+    for d in app_dirs():
         for f in sorted(Path(d).glob("*.desktop")) if os.path.isdir(d) else []:
-            name = icon = exe = comment = ""
+            if f.name in seen:
+                continue
+            seen.add(f.name)
+            name = icon = exe = comment = cats = ""
             nodisplay = False
             section = None
             try:
@@ -63,13 +78,16 @@ def load_apps():
                         exe = v
                     elif k == "Comment" and not comment:
                         comment = v
+                    elif k == "Categories":
+                        cats = v
                     elif k in ("NoDisplay", "Hidden") and v.strip().lower() == "true":
                         nodisplay = True
             except OSError:
                 continue
             if name and not nodisplay:
                 apps.append({"id": f.name, "title": name, "subtitle": comment, "path": str(f),
-                             "category": "apps", "icon": icon, "exec": exe, "snippet": comment})
+                             "category": "apps", "icon": icon, "exec": exe, "snippet": comment,
+                             "categories": cats})
     return apps
 
 
@@ -228,10 +246,12 @@ def score(q, item):
 
 
 class Mock:
-    def __init__(self, dirs, warmup):
+    def __init__(self, dirs, warmup, frecent=()):
         self.started = time.monotonic()
         self.warmup = warmup
         self.items = load_apps() + command_items() + scan(dirs)
+        # id -> launch count; earlier --frecent ids count as used more often
+        self.frecency = {fid: len(frecent) - i for i, fid in enumerate(frecent)}
         self.voice = True
         self.recording = False
         self.reindex_until = 0.0
@@ -266,13 +286,21 @@ class Mock:
                 ranked.sort(key=lambda t: -t[0])
             elif cat == "commands":
                 ranked = [(0.0, i) for i in pool]
+            elif cat == "apps":
+                # like ane-spotlightd: frecency apps first (score 2+, "Frequent"), then the rest
+                ranked = sorted(((2.0 + 0.1 * self.frecency[i["id"]] if self.frecency.get(i["id"]) else 0.0, i)
+                                 for i in pool), key=lambda t: -t[0])
             else:
                 ranked = sorted(((0.0, i) for i in pool if i["category"] not in ("apps", "commands")),
                                 key=lambda t: -t[1].get("mtime", 0)) or [(0.0, i) for i in pool]
             out = list(instant)
             for s, i in ranked[: int(req.get("limit", 24))]:
                 r = dict(i, score=round(s, 2))
-                r["match_reason"] = f"Clipstral {round(s * 100)}%" if s else "Recent"
+                r.pop("categories", None)
+                if not q and s >= 2.0:
+                    r["match_reason"] = "Frequent"
+                else:
+                    r["match_reason"] = f"Clipstral {round(s * 100)}%" if s else "Recent"
                 out.append(r)
             time.sleep(0.004)
             ms = (time.perf_counter() - t0) * 1000 + 3.0
@@ -317,6 +345,8 @@ class Mock:
                 text = str(req.get("text", ""))
                 return {"ok": bool(text), "message": f"copied {len(text)} chars" if text else "nothing to copy"}
             if act in ("open", "reveal"):
+                if act == "open" and req.get("id"):
+                    self.frecency[str(req["id"])] = self.frecency.get(str(req["id"]), 0) + 1
                 return {"ok": False, "message": "mock daemon does not launch; UI falls back locally"}
             return {"ok": False, "message": f"unknown action {act}"}
         return {"ok": False, "message": f"unknown op {op}"}
@@ -341,9 +371,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--socket", default=os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "ane-spotlight.sock"))
     ap.add_argument("--warmup", type=float, default=0.0)
+    ap.add_argument("--frecent", default="", help="comma-separated app ids to seed as frequently used")
     ap.add_argument("dirs", nargs="*", default=[str(Path.home() / "Pictures"), str(Path.home() / "Documents")])
     a = ap.parse_args()
-    mock = Mock([d for d in a.dirs if os.path.isdir(d)], a.warmup)
+    mock = Mock([d for d in a.dirs if os.path.isdir(d)], a.warmup,
+                [x.strip() for x in a.frecent.split(",") if x.strip()])
     try:
         os.unlink(a.socket)
     except FileNotFoundError:

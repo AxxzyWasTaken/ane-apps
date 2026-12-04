@@ -1,22 +1,56 @@
 # ANE Spotlight UI
 
-A floating Liquid Glass launcher and multimodal search HUD for Hyprland / Omarchy on
-the Apple M4 Max, built to replace the Omarchy `SUPER + SPACE` menu: apps, Omarchy
-actions, files, a calculator / unit converter and web shortcuts in one box, plus an
-inline **ANE Studio** for the Neural Engine services. It is a front end only: search,
-status and actions all go to the `ane-spotlight` daemon over
-`$XDG_RUNTIME_DIR/ane-spotlight.sock`.
+A floating, macOS 26 (Tahoe) style Liquid Glass launcher and multimodal search HUD for
+Hyprland / Omarchy on the Apple M4 Max, built to replace the Omarchy `SUPER + SPACE`
+menu: apps, Omarchy actions, files, a calculator / unit converter and web shortcuts in
+one box, a grouped **Apps** grid, and an inline **ANE Studio** for the Neural Engine
+services. It is a front end only: search, status and actions all go to the
+`ane-spotlight` daemon over `$XDG_RUNTIME_DIR/ane-spotlight.sock`.
 
 | File | Purpose |
 | --- | --- |
 | `ane-spotlight-ui` | The app (Python 3, GTK4, libadwaita, GdkPixbuf, optional gtk4-layer-shell; no pip deps) |
 | `ane-spotlight-toggle` | Instant show/hide for a key binding (a signal to the running instance, ~2 ms) |
-| `style.css` | Default "frosted obsidian" Liquid Glass theme |
+| `style.css` | Default Liquid Glass theme |
 | `ane-spotlight.css.tpl` | Omarchy theme template (colours only) |
 | `dev/mock-ane-daemon.py` | Fake daemon that speaks the real IPC contract, for UI work without the ANE |
 
 Arch packages: `python python-gobject python-cairo gtk4 libadwaita` (`gtk4-layer-shell` only for `--layer-shell`)
 (`glycin-gtk4` is used indirectly: GdkPixbuf loads images through glycin on Arch).
+
+## The three states
+
+One glass surface, always 660 px wide, that only ever grows downwards from the capsule:
+
+1. **Idle capsule.** An empty query shows only a 660 x 56 px pill (`border-radius: 28px`,
+   so the ends are exact semicircles): magnifier, "Spotlight Search", and two quiet
+   round buttons at the right end, **Apps** (`Ctrl+1`) and **ANE Studio** (`Ctrl+,`).
+   No strip, cards or footer.
+2. **Results card.** Typing grows the same surface into a single-column card: an inset
+   hairline, one line of small capsule filters (All, Apps, Actions, Images, Docs, Files,
+   Videos) with a whisper-quiet `ANE · 3 ms` badge, then the results: 34 px icon, title
+   over a muted subtitle, a quiet hint on the right (shortcut badge, date, "Open"), and a
+   full-width frosted pill on the selected row. The card hugs its rows (up to ~412 px of
+   list, then it scrolls). Calculator / converter answers are a compact hero row at the
+   top (big answer, expression, `⏎ to copy`; Enter copies and a toast confirms).
+   **Quick Look is on demand**: `→` (caret at the end), `Ctrl+Space` or the selected
+   row's eye button slides a preview pane in beside the list; `←`, `Esc` or a new query
+   folds it away. Selected images also get inline **2× ANE** / **Blur BG** pills.
+3. **Apps grid.** `Ctrl+1`, the capsule's Apps button, or the Apps filter with an empty
+   query: an "Apps" field over a 5-column grid (up to ~530 px of glass, then it scrolls)
+   with **Suggestions** first (the daemon's frecency, else local launch history, else a
+   browser / files / terminal / editor default set) and then sections grouped from the
+   `.desktop` `Categories=` key: Internet & Chat, Productivity, Development, Games,
+   Creativity & Media, Utilities, System, Other (empty ones are skipped). Each section
+   shows one row with a quiet **Show All** (Suggestions: **Show More**) that slides the
+   rest open (**Show Less** folds it). Typing filters the grid live; arrows move a
+   frosted tile highlight, Enter launches, the list button (or Tab) shows the same apps
+   as a results list, Esc clears the filter and then returns to the capsule.
+
+**ANE Studio** (`Ctrl+,`, the capsule's gear, `--panel studio`) keeps Clipstral index
+status and counts, voice isolation, dictation, the webcam denoiser and the quick image
+tools (drop or choose an image, 2× upscale / background blur, before and after), restyled
+as frosted cards on the same glass.
 
 ## Running
 
@@ -24,6 +58,7 @@ Arch packages: `python python-gobject python-cairo gtk4 libadwaita` (`gtk4-layer
 ane-spotlight-ui --daemon          # resident and hidden, started once per session
 ane-spotlight-toggle               # SUPER+SPACE: show / hide (opens instantly)
 ane-spotlight-toggle --studio      # show / hide straight into ANE Studio
+ane-spotlight-ui --panel apps      # one-shot, opens on the Apps grid (--toggle --panel apps for a binding)
 ane-spotlight-ui --panel studio    # one-shot, opens in ANE Studio
 ane-spotlight-ui --category images --query sunset
 ane-spotlight-ui --category commands  # open on the Omarchy actions
@@ -35,6 +70,7 @@ ane-spotlight-ui --quit
 Without `--daemon` the HUD is a one-shot process: it starts showing and exits on Esc,
 on launch, or on the next toggle. With `--daemon` the window is built once and kept
 hidden, so a toggle only maps the surface (no Python or GTK start-up on the hot path).
+`--compact` is still accepted (the idle view is always the bare capsule now).
 
 ### Omarchy: replace `SUPER + SPACE`
 
@@ -47,15 +83,16 @@ Install the two scripts on `PATH` (e.g. `/usr/local/bin/ane-spotlight-ui` and
 o.launch_on_start("ane-spotlight-ui --daemon")
 
 -- ~/.config/hypr/windows.lua (or looknfeel.lua): the draggable floating glass window.
--- rounding = 24 matches the glass corner radius in style.css, so the blur stops
--- exactly at the glass edge. Omit a static `move = ...` rule so Spotlight can
--- remember where you dragged it across close/reopen (Ctrl+0 or double-clicking
--- the top grab pill resets it back to top-center).
+-- rounding = 28 matches the glass corner radius in style.css: exact semicircle ends on
+-- the 56 px capsule, and the same corners on the expanded card, so the blur stops
+-- exactly at the glass edge. Omit a static `move = ...` rule so Spotlight can remember
+-- where you dragged it across close/reopen (Ctrl+0 or double-clicking the empty
+-- capsule resets it back to top-center).
 o.window("^org\\.aurora\\.AneSpotlight$", {
   float = true,
   pin = true,
   border_size = 0,
-  rounding = 24,
+  rounding = 28,
 })
 
 -- ~/.config/hypr/bindings.lua: take over SUPER + SPACE from the Omarchy menu.
@@ -67,24 +104,27 @@ o.bind("SUPER + SPACE", "ANE Spotlight", "/usr/local/bin/ane-spotlight-toggle")
 
 ### Liquid Glass blur
 
-The glass is tinted only ~62 % (70 % on light themes) so that the compositor's
-backdrop blur does the frosting. Omarchy ships with blur off; turn on a strong,
-vibrant blur in `~/.config/hypr/looknfeel.lua`:
+The glass is tinted only ~40 % (~46 % on light themes), with a diagonal specular sheen,
+a bright 1 px rim and an inset top-edge highlight, so the compositor's backdrop blur
+does the frosting and its vibrancy carries the wallpaper's colour through, as in macOS
+26. Omarchy ships with blur off; turn on a strong, vibrant blur in
+`~/.config/hypr/looknfeel.lua`:
 
 ```lua
 hl.config({
   decoration = {
+    rounding_power = 2.0,  -- circular corners, like the CSS border-radius (4.0 would be a squircle)
     blur = {
       enabled = true,
-      size = 10,           -- Omarchy's Glassy toggle uses 4; 8-12 gives the macOS 26 frost
-      passes = 3,
+      size = 14,
+      passes = 4,          -- strong macOS 26 frost; text stays sharp, the glass is above it
       new_optimizations = true,
       xray = false,        -- blur the real windows behind it, not only the wallpaper
-      vibrancy = 0.35,
-      vibrancy_darkness = 0.35,
-      contrast = 1.0,
-      brightness = 0.9,
-      noise = 0.015,
+      vibrancy = 0.65,
+      vibrancy_darkness = 0.25,
+      contrast = 1.05,
+      brightness = 0.95,
+      noise = 0.012,
       popups = true,
     },
   },
@@ -98,56 +138,85 @@ rules. With `--layer-shell` the HUD is a layer surface instead; blur it with
 `hl.layer_rule({ match = { namespace = "^ane-spotlight$" }, blur = true, ignore_alpha = 0.3 })`.
 
 Classic `hyprland.conf` equivalents: `exec-once = ane-spotlight-ui --daemon`,
-`unbind = SUPER, SPACE`, `bind = SUPER, SPACE, exec, ane-spotlight-toggle`, and
-`windowrule = float on, pin on, border_size 0, rounding 24, match:class ^org\.aurora\.AneSpotlight$`
+`unbind = SUPER, SPACE`, `bind = SUPER, SPACE, exec, ane-spotlight-toggle`,
+`decoration { blur { size = 14; passes = 4; vibrancy = 0.65 } }`, and
+`windowrule = float on, pin on, border_size 0, rounding 28, match:class ^org\.aurora\.AneSpotlight$`
 in your Hyprland version's rule syntax.
 
 ## Architecture
 
 - **One surface.** By default the HUD is an undecorated floating `xdg_toplevel`
-  (`app_id` `org.aurora.AneSpotlight`) that is exactly the 780 px glass, so the
-  compositor's blur, rounding and shadow line up with it. Results, Quick Look, Studio
-  and toasts are all revealers and stacks inside that one window: **no GtkPopover,
-  tooltips, context menus or other subsurfaces** (Hyprland 0.56.2 crashes when a
-  subsurface client dies). GtkText's right-click menu and emoji chooser are blocked
-  for the same reason. `--layer-shell` (or `ANE_SPOTLIGHT_LAYER_SHELL=1`) loads
+  (`app_id` `org.aurora.AneSpotlight`) that is exactly the 660 px glass, so the
+  compositor's blur, rounding and shadow line up with it. The width never changes between
+  the capsule, the results, Apps and Studio, so the window only grows and shrinks
+  downwards and the saved drag position stays exact. Results, Quick Look, the Apps grid,
+  Studio and toasts are revealers and stacks inside that one window (a revealer opens the
+  body from the capsule, a height-interpolating stack cross-fades between panels): **no
+  GtkPopover, tooltips, context menus or other subsurfaces** (Hyprland 0.56.2 crashes when
+  a subsurface client dies). GtkText's right-click menu and emoji chooser are blocked for
+  the same reason. `--layer-shell` (or `ANE_SPOTLIGHT_LAYER_SHELL=1`) loads
   `libgtk4-layer-shell.so` before `Gtk` and makes it the old pinned `OVERLAY` layer
   surface instead (namespace `ane-spotlight`, anchored top, exclusive keyboard).
-- **Drag it anywhere.** Grab the handle pill at the top of the glass, or any empty
-  part of the search row, the landing strip, the category bar, the Studio header or
-  a toast. A `Gtk.GestureDrag` waits for the pointer to pass the drag threshold and
-  then calls `Gdk.Toplevel.begin_move`, so the compositor moves the surface itself
-  (native refresh rate, no client round trips); `SUPER + drag` works too. Presses on
-  the text field, buttons, switches and result rows keep their own meaning.
-  Double-clicking the handle or `Ctrl+0` puts it back at the default spot (Hyprland
-  `hl.dsp.window.move`, falling back to `moveactive` / `centerwindow`; ignored on
-  other compositors and in layer-shell mode, where nothing can move).
+- **Drag it anywhere.** There is no visible grab handle: the whole capsule is one. Press
+  and drag on its chrome (the magnifier, the padding) or on the **empty** search field,
+  or on any empty part of the filter line, the results background, the Apps section
+  headers, the Studio header or a toast. A `Gtk.GestureDrag` waits for the pointer to pass
+  the drag threshold and then calls `Gdk.Toplevel.begin_move`, so the compositor moves
+  the surface itself (native refresh rate, no client round trips); `SUPER + drag` works
+  too. On the capsule the gestures run in the capture phase, so an empty field moves the
+  window instead of GtkText taking the press; once there is text, a press-drag on it
+  selects text as usual. Buttons, switches, rows and tiles keep their own meaning.
+  Double-clicking the empty capsule or `Ctrl+0` clears the saved position and puts it back
+  at the default spot (Hyprland `hl.dsp.window.move`, falling back to `movewindowpixel` /
+  `centerwindow`; ignored on other compositors and in layer-shell mode).
+- **Position memory.** On hide the floating position is read from `hyprctl clients -j`
+  and kept in `$XDG_STATE_HOME/ane-spotlight/pos.json` (atomic write); on show it is
+  restored (clamped to the monitor), else the glass is centred at 16 % of the monitor
+  height. `HYPRLAND_INSTANCE_SIGNATURE` is found in `$XDG_RUNTIME_DIR/hypr` when the
+  daemon was started without it.
 - **Focus.** In floating mode the HUD hides itself when another window takes focus,
   except while the file dialog is open, during a move, while a file is dragged over
   the Studio dropzone, or in Studio (dropping an image means clicking a file manager
   first). `--no-autohide` turns that off. The toggle hides a focused HUD and brings a
-  visible but unfocused one back to the front.
-- **Size follows content.** The window's default height is 1 px, so the surface
-  always takes the content's minimum height. A tick callback re-applies it while the
-  revealers animate: 68 px pill plus the landing strip (~140 px), ~514 px split view,
-  and back. The top edge stays put, so the glass grows downwards like Spotlight.
+  visible but unfocused one back to the front. Focus checks go through the window's focus
+  widget (`get_focus().is_ancestor(entry)`), never `has_focus()` on the field, and
+  re-focusing puts the caret at the end, so typed characters never replace each other.
+- **Size follows content.** The window's default height is 1 px, so the surface always
+  takes the content's minimum height; the results and Apps scrollers get their content
+  height (capped) as `min-content-height`. A tick callback re-applies both while the
+  revealers and the stack animate: 56 px capsule, ~180-500 px results, ~530 px Apps,
+  ~510 px Studio, and back.
 - **Never blocks the UI.** Every socket call runs on a worker thread
   (`AneClient`, one connection per newline-delimited JSON request) and returns
   through `GLib.idle_add`. Searches are debounced by 60 ms and tagged with a
-  generation number so stale answers are dropped. Thumbnails and previews are
+  generation number so stale answers are dropped; Enter during the debounce fires the
+  search at once and opens the top match when it lands. Thumbnails and previews are
   decoded and scaled off-thread by GdkPixbuf into `Gdk.MemoryTexture`s (LRU cache).
 - **Graceful daemon loss.** If the socket is missing, refusing, or the daemon replies
-  `ok:false` (warming up), the HUD falls back to local `.desktop` app search
-  (`LOCAL` badge and a yellow banner) and the status poll keeps retrying. Open and
-  reveal go to the daemon (`op: action`) and fall back to Gio
-  (`DesktopAppInfo.launch`, `launch_default_for_uri`, `FileManager1.ShowItems`) only
-  when the daemon did not take the request, never after a timeout.
+  `ok:false` (warming up), the HUD falls back to local `.desktop` app search plus the
+  Omarchy quick actions under their canonical IDs (`cmd:appearance.theme`,
+  `cmd:appearance.background`, `cmd:system.lock`, `cmd:learn.keybindings`), with a
+  `LOCAL` badge and a yellow banner, and the status poll keeps retrying. Open and reveal
+  go to the daemon (`op: action`) and fall back to Gio (`DesktopAppInfo.launch`,
+  `launch_default_for_uri`, `FileManager1.ShowItems`) only when the daemon did not take
+  the request, never after a timeout.
+- **Apps index.** `Gio.AppInfo.get_all()` (re-read at most once a minute) feeds the
+  grid and the offline search; `DesktopAppInfo` getters such as `get_categories()` go
+  through a helper that works on every PyGObject (with `GioUnix` loaded, 3.50 only
+  accepts the unbound `DesktopAppInfo.get_categories(info)` form). App launches from the
+  grid or the results are also counted in `$XDG_STATE_HOME/ane-spotlight/apps.json` for
+  Suggestions while the daemon is down.
+- **Icons.** Flatpak export dirs are added to the icon search path, and when the
+  configured GTK icon theme does not exist (e.g. `Yaru-grey`) the HUD switches to the
+  first installed of Papirus-Dark, Papirus, Yaru-dark, Adwaita, Yaru, breeze. Every
+  result, preview and grid icon is checked with `has_icon()` / `has_gicon()` first and
+  falls back to a generic one, so no `image-missing` placeholder ever shows.
 - **Single instance.** `Gtk.Application` (`org.aurora.AneSpotlight`) forwards a second
   invocation's command line over D-Bus. The pidfile
   `$XDG_RUNTIME_DIR/ane-spotlight-ui.pid` plus `SIGUSR1` (toggle) / `SIGUSR2`
   (studio) give the shell toggle its fast path; the actions `app.toggle`, `app.show`,
-  `app.hide`, `app.studio` and `app.quit` are also exported on D-Bus. Signals use
-  `GLibUnix.signal_add` and apps `GioUnix.DesktopAppInfo` where available (PyGObject
+  `app.hide`, `app.apps`, `app.studio` and `app.quit` are also exported on D-Bus. Signals
+  use `GLibUnix.signal_add` and apps `GioUnix.DesktopAppInfo` where available (PyGObject
   3.52+), falling back to `GLib.unix_signal_add` / `Gio.DesktopAppInfo`.
 - **Image tools.** The Studio dropzone accepts `Gdk.FileList`, `Gio.File` or URI text.
   "Choose Image…" uses `Gtk.FileDialog` (portal); the HUD steps aside while the
@@ -160,7 +229,8 @@ The stylesheet is assembled, in order, from:
 1. `style.css` (next to the script, or `/usr/share/ane-spotlight/style.css`),
 2. Omarchy `colors.toml` / `spotifast.json` in `~/.local/state/omarchy/current/theme/`
    (or the older `~/.config/omarchy/current/theme/`), mapped to the `@ane_*` colours,
-   with light-mode adjustments when the theme says `mode = "light"`,
+   with light-mode adjustments when the theme says `mode = "light"` (a slightly denser
+   ~46 % tint, a white text lift instead of the dark text shadow, grey selection pills),
 3. the rendered template `ane-spotlight.css` from that same directory,
 4. `~/.config/ane-spotlight/theme.css` (your own overrides).
 
@@ -174,26 +244,30 @@ The theme files are re-checked each time the HUD opens, so a theme switch shows 
 the next toggle without a restart. Only hex colours from theme files are accepted.
 A theme's `muted` colour is pulled 40 % toward its foreground so secondary text stays
 legible on the translucent glass. `@ane_rim` (white by default) is the specular light
-on the glass edge, pills and selection; redefine it in `theme.css` to tint it.
+on the glass edge, pills and selection, and `@ane_text_shadow` the soft lift under text;
+redefine either in `theme.css` to tint them. The glass prefers SF Pro / Inter and falls
+back to the system sans.
 
 ## Keyboard
 
 | Key | Action |
 | --- | --- |
-| type | search (60 ms debounce); typing in Studio returns to search |
-| `Up` / `Down`, `Ctrl+P` / `Ctrl+N`, `PgUp` / `PgDn` | move the selection |
-| `Enter` | open / launch / run the selected result (first result if none); on a calculator result: copy it and stay open |
+| type | search (60 ms debounce); in Apps: filter the grid; typing in Studio returns to search |
+| `Up` / `Down`, `Ctrl+P` / `Ctrl+N`, `PgUp` / `PgDn` | move the selection (Apps: by row) |
+| `Left` / `Right` (Apps) | previous / next tile (with a filter typed: after entering the grid with `Down`) |
+| `Enter` | open / launch / run the selected result (first one if none); calculator: copy and stay open; Apps: launch the tile (no match: search everything) |
 | `Ctrl+Enter` | reveal in the file manager (files only) |
+| `Right` (caret at the end), `Ctrl+Space` | Quick Look on the selected result |
+| `Left` | close Quick Look |
 | `Ctrl+C` | copy the selected path / URL / calculator result (normal copy when text is selected) |
-| `Tab` / `Shift+Tab` | next / previous category (All, Apps, Actions, Images, Videos, Docs, Files) |
-| `Alt+1` … `Alt+7` | jump to a category |
-| `Ctrl+,` | toggle ANE Studio |
+| `Tab` / `Shift+Tab` | next / previous category; in Apps: the apps as a list |
+| `Alt+1` … `Alt+7` | All, Apps (the grid when the query is empty), Actions, Images, Docs, Files, Videos |
+| `Ctrl+1` | Apps grid on / off |
+| `Ctrl+,` | ANE Studio on / off |
 | `Ctrl+0` | move the window back to its default spot (Hyprland) |
-| `Esc` | leave Studio → clear the query → leave browsing → close |
+| `Esc` | close Quick Look → leave Studio / clear the Apps filter → leave Apps → clear the query → leave browsing → close |
 
-Double-click a result to open it. On the empty-query landing, the Quick Actions
-(Themes, Wallpaper, Lock, Keybindings, Dictate, ANE Studio) run straight away, and the
-category chips with their index counts open that category.
+Double-click a result or click a tile to open it.
 
 ## Daemon contract
 
@@ -224,17 +298,20 @@ answered locally, next to the local app search.
 ## Development
 
 ```sh
-dev/mock-ane-daemon.py ~/Pictures ~/Documents &   # --warmup 5 to test the fallback
-./ane-spotlight-ui --query ane
+dev/mock-ane-daemon.py ~/Pictures ~/Documents &   # --warmup 5 to test the fallback,
+./ane-spotlight-ui --query ane                     # --frecent firefox.desktop,code.desktop for Suggestions
 ```
 
-Checked headless under sway (wlroots, pixman) with the mock daemon and a
-wlr-virtual-pointer client: the floating window renders at exactly 780 px; dragging
-the handle and the empty strip background moves it, while pressing in the text field
-or on a pill does not; double-clicking the handle without Hyprland is a no-op;
-`ane-spotlight-toggle` shows, hides and opens Studio on a `--daemon` instance;
-landing with Quick Actions and counts, calculator hero card with "Copy Result" and the
-"Copied 8,760" toast, unit conversion, Actions tab with key caps, web result, image
-Quick Look, Studio, Omarchy dark (with the rendered template) and light themes, and
-`--layer-shell`; stderr empty (no GTK warnings, no PyGI deprecation warnings with
-PyGObject 3.50).
+Checked headless under sway 1.10 (wlroots headless backend, pixman) with the mock
+daemon, Papirus icons, 45 fixture `.desktop` apps and pre-blurred wallpapers standing in
+for Hyprland's blur, driven by `wtype` and a wlr-virtual-pointer client: idle capsule
+(660 x 56) dark and light; typing "yapfast" char by char (all characters land, caret at
+the end); results with dates and shortcut badges; inline 2× ANE / Blur BG pills; Quick
+Look on `→` for docs and images; "theme" (Actions + files); "24 * 365" hero row, Enter,
+"Copied 8,760" toast; Apps grid with daemon-frecency Suggestions and the 8 category
+sections, keyboard tile navigation, a pointer click on Show All / Show Less, live filter;
+Studio dark and light; a busy bright wallpaper with a missing GTK icon theme (falls back
+to Papirus-Dark, no missing icons); daemon offline (LOCAL badge, banner, local quick
+action and app Suggestions); dragging the empty capsule moves the window while a
+press-drag on typed text does not; fast Enter launches the top match and the HUD exits.
+`GTK_A11Y=none`: stderr empty in every run (no GTK, CSS or PyGObject warnings).
