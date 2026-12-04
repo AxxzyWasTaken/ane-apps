@@ -156,10 +156,11 @@ APP_DEFAULT_KINDS = ("WebBrowser", "FileManager", "TerminalEmulator", "TextEdito
 # ---------------------------------------------------------------------------
 
 def _want_layer_shell() -> bool:
-    """Layer shell is opt-in: --layer-shell or ANE_SPOTLIGHT_LAYER_SHELL=1."""
-    if os.environ.get("ANE_SPOTLIGHT_NO_LAYER_SHELL") or "--no-layer-shell" in sys.argv:
+    """Layer shell overlay is the default (exclusive, never appears in top bar/dock/Alt+Tab).
+    Pass --floating / --no-layer-shell or ANE_SPOTLIGHT_NO_LAYER_SHELL=1 for a floating window."""
+    if os.environ.get("ANE_SPOTLIGHT_NO_LAYER_SHELL") or "--no-layer-shell" in sys.argv or "--floating" in sys.argv:
         return False
-    return "--layer-shell" in sys.argv or os.environ.get("ANE_SPOTLIGHT_LAYER_SHELL", "") not in ("", "0")
+    return os.environ.get("ANE_SPOTLIGHT_LAYER_SHELL", "1") != "0"
 
 
 def _preload_layer_shell() -> bool:
@@ -1333,6 +1334,10 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._dialog_open = False
         self._dnd_hover = False      # a file is being dragged over the Studio dropzone
         self._drag_ok = False
+        self._layer_dragging = False
+        self._layer_drag_start: tuple[int, int, int, int] | None = None
+        self._layer_x = 0
+        self._layer_y = 0
         self._moved_at = 0.0         # last compositor move (focus may blink meanwhile)
         self._autohide_id = 0
         self._restore_pos_id = 0
@@ -1366,8 +1371,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self.set_decorated(False)
         self.set_resizable(False)
         self._setup_layer_shell()
-        self.pad_x, self.pad_top, self.pad_bottom = \
-            (SHADOW_X, SHADOW_TOP, SHADOW_BOTTOM) if self.layer_shell else (0, 0, 0)
+        self.pad_x, self.pad_top, self.pad_bottom = (0, 0, 0)
         self.add_css_class("layer" if self.layer_shell else "floating")
         self.set_default_size(GLASS_W + 2 * self.pad_x, 1)
         self._build()
@@ -1390,10 +1394,15 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         LayerShell.set_namespace(self, LAYER_NAMESPACE)
         LayerShell.set_layer(self, LayerShell.Layer.OVERLAY)
         LayerShell.set_anchor(self, LayerShell.Edge.TOP, True)
-        LayerShell.set_margin(self, LayerShell.Edge.TOP, max(0, TOP_MARGIN - SHADOW_TOP))
+        LayerShell.set_anchor(self, LayerShell.Edge.LEFT, True)
         LayerShell.set_keyboard_mode(self, LayerShell.KeyboardMode.EXCLUSIVE)
         LayerShell.set_exclusive_zone(self, -1)
         self.layer_shell = True
+        pos = self._saved_pos if self._saved_pos is not None else self._default_pos()
+        if pos is not None:
+            self._apply_layer_pos(pos[0], pos[1])
+        else:
+            self._apply_layer_pos(max(8, (1728 - GLASS_W) // 2), TOP_MARGIN)
 
     def _kick_resize(self, duration=0.32) -> None:
         """Let the surface follow the revealer / stack animations, growing and shrinking."""
@@ -1433,6 +1442,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         drag = Gtk.GestureDrag(button=Gdk.BUTTON_PRIMARY)
         drag.connect("drag-begin", self._on_drag_begin, handle)
         drag.connect("drag-update", self._on_drag_update)
+        drag.connect("drag-end", self._on_drag_end)
         if pill:
             drag.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         widget.add_controller(drag)
@@ -1463,10 +1473,39 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         if n_press == 2 and (handle or self._drag_hit(gesture.get_widget(), x, y) is not None):
             self.recenter()
 
+    def _hypr_cursor_pos(self) -> tuple[int, int] | None:
+        """Read global cursor (x, y) directly from Hyprland's AF_UNIX socket (~0.1 ms)."""
+        env = self._hypr_env()
+        if env is None:
+            return None
+        sig = env.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+        rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        sock_path = os.path.join(rt, "hypr", sig, ".socket.sock")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.05)
+                s.connect(sock_path)
+                s.sendall(b"cursorpos")
+                raw = s.recv(128).decode("utf-8", errors="ignore").strip()
+            parts = raw.split(",")
+            if len(parts) == 2:
+                return (int(float(parts[0].strip())), int(float(parts[1].strip())))
+        except Exception:
+            return None
+        return None
+
+    def _apply_layer_pos(self, x: int, y: int) -> None:
+        if not self.layer_shell or LayerShell is None:
+            return
+        cx, cy = self._clamp_pos((x, y))
+        self._layer_x, self._layer_y = cx, cy
+        LayerShell.set_margin(self, LayerShell.Edge.LEFT, cx)
+        LayerShell.set_margin(self, LayerShell.Edge.TOP, cy)
+
     def _on_drag_begin(self, gesture, x, y, handle) -> None:
         self._drag_ok = False
-        if self.layer_shell:
-            return  # layer surfaces are pinned by their anchors: nothing to move
+        self._layer_dragging = False
+        self._layer_drag_start = None
         if not handle:
             hit = self._drag_hit(gesture.get_widget(), x, y)
             if hit is None:
@@ -1477,8 +1516,34 @@ class SpotlightWindow(Gtk.ApplicationWindow):
                 gesture.set_state(Gtk.EventSequenceState.CLAIMED)
                 self._focus_entry()
         self._drag_ok = True
+        if self.layer_shell:
+            cpos = self._hypr_cursor_pos()
+            if cpos is not None:
+                self._layer_drag_start = (cpos[0], cpos[1], self._layer_x, self._layer_y)
 
     def _on_drag_update(self, gesture, dx, dy) -> None:
+        if self.layer_shell:
+            if not self._drag_ok and not self._layer_dragging:
+                return
+            if not self._layer_dragging:
+                settings = Gtk.Settings.get_default()
+                threshold = settings.get_property("gtk-dnd-drag-threshold") if settings else 8
+                if dx * dx + dy * dy < max(3, threshold * 0.5) ** 2:
+                    return
+                self._layer_dragging = True
+                self._drag_ok = False
+                gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+            self._moved_at = time.monotonic()
+            if self._layer_drag_start is not None:
+                cpos = self._hypr_cursor_pos()
+                if cpos is not None:
+                    cx0, cy0, lx0, ly0 = self._layer_drag_start
+                    self._apply_layer_pos(lx0 + (cpos[0] - cx0), ly0 + (cpos[1] - cy0))
+                    return
+            # Non-Hyprland layer-shell fallback: direct incremental offset.
+            self._apply_layer_pos(self._layer_x + round(dx), self._layer_y + round(dy))
+            return
+
         if not self._drag_ok:
             return
         settings = Gtk.Settings.get_default()
@@ -1511,6 +1576,17 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             surface.begin_move(device, button, px + tx, py + ty, stamp)
         except Exception as exc:  # noqa: BLE001 - never break input over a move request
             log("begin_move failed:", exc)
+
+    def _on_drag_end(self, _gesture, _dx, _dy) -> None:
+        was_layer_drag = self._layer_dragging
+        self._drag_ok = False
+        self._layer_dragging = False
+        self._layer_drag_start = None
+        if was_layer_drag and self.layer_shell:
+            pos = (self._layer_x, self._layer_y)
+            if pos != self._saved_pos:
+                self._saved_pos = pos
+                self._write_saved_pos(pos)
 
     def _hypr_env(self) -> dict[str, str] | None:
         """Return an env dict with HYPRLAND_INSTANCE_SIGNATURE if running under Hyprland."""
@@ -1552,23 +1628,36 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         except OSError as exc:
             log("save pos failed:", exc)
 
+    def _monitor_geometry(self):
+        display = Gdk.Display.get_default()
+        if display is None:
+            return None
+        surface = self.get_surface()
+        mon = display.get_monitor_at_surface(surface) if surface is not None else None
+        if mon is None:
+            mons = display.get_monitors()
+            if mons is not None and mons.get_n_items() > 0:
+                mon = mons.get_item(0)
+        return mon.get_geometry() if mon is not None else None
+
     def _default_pos(self) -> tuple[int, int] | None:
-        display, surface = self.get_display(), self.get_surface()
-        if display is not None and surface is not None:
-            mon = display.get_monitor_at_surface(surface)
-            if mon is not None:
-                geo = mon.get_geometry()
-                w = max(GLASS_W, self.get_width())
-                return (geo.x + max(0, (geo.width - w) // 2), geo.y + round(geo.height * TOP_FRACTION))
+        geo = self._monitor_geometry()
+        if geo is not None:
+            w = max(GLASS_W, self.get_width())
+            if self.layer_shell:
+                return (max(8, (geo.width - w) // 2), round(geo.height * TOP_FRACTION))
+            return (geo.x + max(0, (geo.width - w) // 2), geo.y + round(geo.height * TOP_FRACTION))
         return None
 
     def _clamp_pos(self, pos: tuple[int, int]) -> tuple[int, int]:
         x, y = int(pos[0]), int(pos[1])
-        display, surface = self.get_display(), self.get_surface()
-        if display is not None and surface is not None:
-            mon = display.get_monitor_at_surface(surface)
-            if mon is not None:
-                geo = mon.get_geometry()
+        geo = self._monitor_geometry()
+        if geo is not None:
+            if self.layer_shell:
+                w = max(GLASS_W, self.get_width())
+                x = max(8, min(x, max(8, geo.width - w - 8)))
+                y = max(8, min(y, max(8, geo.height - SEARCH_H - 8)))
+            else:
                 x = max(geo.x + 8, min(x, geo.x + geo.width - 140))
                 y = max(geo.y + 8, min(y, geo.y + geo.height - 96))
         return (x, y)
@@ -1618,8 +1707,14 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             log("window move failed:", exc)
 
     def save_position(self) -> None:
-        """Capture current Hyprland floating coordinates before hiding."""
-        if self.layer_shell or not self.get_visible():
+        """Capture current coordinates before hiding."""
+        if not self.get_visible():
+            return
+        if self.layer_shell:
+            pos = (self._layer_x, self._layer_y)
+            if self._saved_pos is not None and pos != self._saved_pos:
+                self._saved_pos = pos
+                self._write_saved_pos(pos)
             return
         env = self._hypr_env()
         if env is None:
@@ -1641,8 +1736,13 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             pass
 
     def restore_position(self) -> None:
-        """Restore the last dragged position (or default top-center) when mapped on Hyprland."""
-        if self.layer_shell or self._hypr_env() is None:
+        """Restore the last dragged position (or default top-center)."""
+        if self.layer_shell:
+            target = self._saved_pos if self._saved_pos is not None else self._default_pos()
+            if target is not None:
+                self._apply_layer_pos(target[0], target[1])
+            return
+        if self._hypr_env() is None:
             return
         for attr in ("_restore_pos_id", "_restore_pos_id2"):
             sid = getattr(self, attr, 0)
@@ -1671,11 +1771,16 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._restore_pos_id2 = GLib.timeout_add(95, retry2)
 
     def recenter(self) -> None:
-        """Clear saved drag position and snap back to default top-center (Hyprland only)."""
+        """Clear saved drag position and snap back to default top-center."""
         self._saved_pos = None
         self._write_saved_pos(None)
+        if self.layer_shell:
+            pos = self._default_pos()
+            if pos is not None:
+                self._apply_layer_pos(pos[0], pos[1])
+            return
         env = self._hypr_env()
-        if self.layer_shell or env is None:
+        if env is None:
             return
         pos = self._default_pos()
         if pos is not None:
@@ -3763,8 +3868,9 @@ def build_parser() -> argparse.ArgumentParser:
     # The idle view is always the bare capsule now; kept so old key bindings still parse.
     p.add_argument("--compact", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--layer-shell", action="store_true",
-                   help="pin the HUD as an overlay layer surface (not draggable; default is a floating window)")
-    p.add_argument("--no-layer-shell", action="store_true", help=argparse.SUPPRESS)  # old default, now a no-op
+                   help="pin the HUD as an exclusive overlay layer surface (default)")
+    p.add_argument("--floating", "--no-layer-shell", dest="floating", action="store_true",
+                   help="use a normal floating window instead of wlr-layer-shell")
     p.add_argument("--autohide", action="store_true",
                    help="floating window: close automatically when focus moves to another window")
     p.add_argument("--no-autohide", action="store_true", help=argparse.SUPPRESS)  # now the default
@@ -4055,10 +4161,13 @@ class AneSpotlightApp(_AppBase):
             win.entry.set_position(-1)
         if category:
             win.set_category(category)
+        if not was_visible and win.layer_shell:
+            win.restore_position()
         win.present()
         win._focus_entry()
         if not was_visible:
-            win.restore_position()
+            if not win.layer_shell:
+                win.restore_position()
             win.play_appear()
             win.refresh_status()
 
@@ -4100,9 +4209,10 @@ class AneSpotlightApp(_AppBase):
 def main(argv: list[str]) -> int:
     # Parse locally first so --help and bad flags never reach a running instance.
     args = build_parser().parse_args(argv[1:])
-    if args.layer_shell and LayerShell is None:
+    want_ls = (not args.floating) and (args.layer_shell or _want_layer_shell())
+    if want_ls and LayerShell is None:
         log("gtk4-layer-shell unavailable; using a floating window")
-    args.layer_shell = (args.layer_shell or _want_layer_shell()) and LayerShell is not None
+    args.layer_shell = want_ls and LayerShell is not None
     app = AneSpotlightApp(args)
     return app.run(argv)
 
