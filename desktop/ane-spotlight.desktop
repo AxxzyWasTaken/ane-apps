@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ANE Spotlight
+GenericName=Multimodal AI Search
+Comment=macOS-style Spotlight powered by Mistral Clipstral on Apple Neural Engine
+Exec=/usr/local/bin/ane-spotlight-toggle
+Icon=/usr/local/share/icons/hicolor/scalable/apps/ane-spotlight.svg
+Terminal=false
+Categories=Utility;System;
+Keywords=spotlight;search;clipstral;ane;ai;images;videos;files;
+StartupNotify=false

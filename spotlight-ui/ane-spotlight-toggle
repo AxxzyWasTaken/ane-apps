@@ -1,0 +1,28 @@
+#!/bin/sh
+# Instant show/hide for ANE Spotlight (bind it to SUPER+D).
+#   ane-spotlight-toggle            toggle the search HUD
+#   ane-spotlight-toggle --studio   toggle straight into ANE Studio
+# A running instance gets a signal (no Python start-up, a few ms); otherwise
+# a new instance is started already showing.
+set -eu
+sig=USR1
+[ "${1:-}" = "--studio" ] && sig=USR2
+pidfile="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ane-spotlight-ui.pid"
+if [ -r "$pidfile" ]; then
+  pid=$(cat "$pidfile" 2>/dev/null || true)
+  case "$pid" in
+    ''|*[!0-9]*) ;;
+    *)
+      if tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q 'ane-spotlight-ui'; then
+        kill -s "$sig" "$pid" && exit 0
+      fi
+      ;;
+  esac
+fi
+self=$(readlink -f "$0")
+ui="$(dirname "$self")/ane-spotlight-ui"
+[ -x "$ui" ] || ui=ane-spotlight-ui
+if [ "$sig" = USR2 ]; then
+  exec "$ui" --toggle --panel studio
+fi
+exec "$ui" --toggle

@@ -1,0 +1,11 @@
+models/
+**/__pycache__/
+*.pyc
+*.hwx
+*.bin
+*.onnx
+*.safetensors
+*.wav
+*.png
+*.jpg
+*.tmp

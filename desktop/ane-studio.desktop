@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ANE Studio
+GenericName=Apple Neural Engine Hub
+Comment=Control ANE Voice Isolation, Whisper Dictation, 2x Image Upscaler, Background Blur & Clipstral Index
+Exec=/usr/local/bin/ane-spotlight-toggle --studio
+Icon=/usr/local/share/icons/hicolor/scalable/apps/ane-spotlight.svg
+Terminal=false
+Categories=Utility;AudioVideo;Graphics;
+Keywords=ane;neural;upscale;blur;voice;mic;whisper;clipstral;studio;
+StartupNotify=false

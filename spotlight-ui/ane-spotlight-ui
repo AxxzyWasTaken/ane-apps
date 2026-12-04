@@ -1,0 +1,2506 @@
+#!/usr/bin/env python3
+"""ANE Spotlight: floating glass launcher, multimodal search HUD and ANE Studio.
+
+GTK4 + gtk4-layer-shell + libadwaita front end for the ane-spotlight daemon
+($XDG_RUNTIME_DIR/ane-spotlight.sock, newline-delimited JSON).
+
+    ane-spotlight-ui                 open the HUD (Esc closes it, process exits)
+    ane-spotlight-ui --daemon        stay resident and hidden; toggles are instant
+    ane-spotlight-ui --toggle        show/hide the running instance (or start one)
+    ane-spotlight-ui --panel studio  open straight into ANE Studio
+
+Everything (results, previews, studio, toasts) lives inside one top-level
+layer-shell surface: no popovers, tooltips or other subsurface popups.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import re
+import signal
+import socket
+import sys
+import threading
+import time
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+
+APP_ID = "org.aurora.AneSpotlight"
+APP_NAME = "ANE Spotlight"
+LAYER_NAMESPACE = "ane-spotlight"
+
+GLASS_W = 780            # visible glass width
+SHADOW_X = 18            # transparent margin for the drop shadow (left/right)
+SHADOW_TOP = 6
+SHADOW_BOTTOM = 30
+TOP_MARGIN = 120         # glass top edge distance from the monitor top
+SEARCH_H = 68            # compact pill height
+SPLIT_H = 404            # results + preview area (glass ~520 px when expanded)
+STUDIO_H = 450
+LIST_W = 358             # ~46 % of the glass
+DEBOUNCE_MS = 60
+SEARCH_LIMIT = 24
+PLACEHOLDER = "Search apps, images, videos, notes, everything… (Clipstral ANE)"
+
+CATEGORIES = (
+    # key, label, icon (with fallbacks)
+    ("all", "All", ("view-grid-symbolic", "view-app-grid-symbolic")),
+    ("apps", "Apps", ("view-app-grid-symbolic", "application-x-executable-symbolic")),
+    ("images", "Images", ("image-x-generic-symbolic",)),
+    ("videos", "Videos", ("video-x-generic-symbolic", "camera-video-symbolic")),
+    ("docs", "Docs", ("x-office-document-symbolic", "text-x-generic-symbolic")),
+    ("files", "Files", ("folder-symbolic", "folder-documents-symbolic")),
+)
+CATEGORY_KEYS = [c[0] for c in CATEGORIES]
+CATEGORY_ICON = {c[0]: c[2] for c in CATEGORIES}
+
+
+# ---------------------------------------------------------------------------
+# gtk4-layer-shell must be loaded before libwayland-client, i.e. before Gtk.
+# ---------------------------------------------------------------------------
+
+def _preload_layer_shell() -> bool:
+    if os.environ.get("ANE_SPOTLIGHT_NO_LAYER_SHELL") or "--no-layer-shell" in sys.argv:
+        return False
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        return False
+    for name in ("libgtk4-layer-shell.so", "libgtk4-layer-shell.so.0"):
+        try:
+            ctypes.CDLL(name)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+LAYER_SHELL_LOADED = _preload_layer_shell()
+
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Graphene", "1.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Graphene, Gtk, Pango  # noqa: E402
+
+try:
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw  # noqa: E402
+except (ValueError, ImportError):
+    Adw = None
+
+LayerShell = None
+if LAYER_SHELL_LOADED:
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as LayerShell  # noqa: E402
+    except (ValueError, ImportError):
+        LayerShell = None
+
+
+def log(*parts) -> None:
+    print("ane-spotlight-ui:", *parts, file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+
+def runtime_dir() -> Path:
+    d = os.environ.get("XDG_RUNTIME_DIR") or GLib.get_user_runtime_dir()
+    return Path(d)
+
+
+def default_socket() -> Path:
+    env = os.environ.get("ANE_SPOTLIGHT_SOCKET")
+    return Path(env) if env else runtime_dir() / "ane-spotlight.sock"
+
+
+def pidfile_path() -> Path:
+    return runtime_dir() / "ane-spotlight-ui.pid"
+
+
+HOME = Path.home()
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "ane-spotlight"
+OMARCHY_THEME_DIRS = (
+    HOME / ".local/state/omarchy/current/theme",
+    HOME / ".config/omarchy/current/theme",
+)
+
+
+def find_style_css() -> Path | None:
+    here = Path(__file__).resolve().parent
+    candidates = [
+        os.environ.get("ANE_SPOTLIGHT_STYLE"),
+        here / "style.css",
+        here.parent / "share/ane-spotlight/style.css",
+        Path("/usr/local/share/ane-spotlight/style.css"),
+        Path("/usr/share/ane-spotlight/style.css"),
+    ]
+    for c in candidates:
+        if c and Path(c).is_file():
+            return Path(c)
+    return None
+
+
+# Used only when style.css is missing, so the HUD still looks like glass.
+FALLBACK_CSS = """
+@define-color ane_bg #16171c; @define-color ane_fg #e8eaf0; @define-color ane_muted #8b90a0;
+@define-color ane_accent #60a5fa; @define-color ane_green #4ade80; @define-color ane_yellow #facc15;
+@define-color ane_red #f87171; @define-color ane_hairline rgba(255,255,255,0.11);
+@define-color ane_highlight rgba(255,255,255,0.07); @define-color ane_surface rgba(255,255,255,0.045);
+@define-color ane_surface_hover rgba(255,255,255,0.08); @define-color ane_shadow rgba(0,0,0,0.45);
+@define-color ane_well rgba(0,0,0,0.27);
+window.ane-window { background: none; background-color: transparent; }
+.ane-glass { background-color: alpha(@ane_bg, 0.88); border: 1px solid @ane_hairline;
+  border-radius: 18px; color: @ane_fg; }
+text.ane-search-entry { font-size: 18px; background: none; }
+.dim, .ane-row-sub, .ane-strip-label, .ane-card-sub { color: @ane_muted; }
+list.ane-results { background: none; }
+list.ane-results > row:selected { background-color: alpha(@ane_accent, 0.2); border-radius: 10px; }
+.ane-card { background-color: @ane_surface; border-radius: 12px; padding: 12px; }
+"""
+
+
+# Light Omarchy themes: recessed panels and shadows must not go muddy grey.
+LIGHT_CSS = """
+/* light theme adjustments */
+@define-color ane_well alpha(@ane_fg, 0.05);
+@define-color ane_shadow rgba(0, 0, 0, 0.18);
+@define-color ane_highlight rgba(255, 255, 255, 0.5);
+"""
+
+
+# ---------------------------------------------------------------------------
+# Theme: Omarchy colors.toml / spotifast.json / rendered template / user CSS
+# ---------------------------------------------------------------------------
+
+HEX_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+THEME_ALIASES = {
+    "ane_bg": ("background", "bg", "base", "window_bg"),
+    "ane_fg": ("foreground", "fg", "text"),
+    "ane_accent": ("accent", "primary", "highlight", "blue"),
+    "ane_muted": ("muted", "subtext", "comment", "dim", "dark_foreground", "color8"),
+    "ane_green": ("green", "success", "color2"),
+    "ane_yellow": ("yellow", "warning", "color3"),
+    "ane_red": ("red", "error", "color1"),
+}
+
+
+def _flatten_colors(data) -> dict:
+    out: dict = {}
+    if not isinstance(data, dict):
+        return out
+    for key, value in data.items():
+        if isinstance(value, str):
+            out.setdefault(str(key).lower(), value.strip())
+        elif isinstance(value, dict) and key in ("colors", "colours", "theme", "palette", "normal"):
+            for k, v in _flatten_colors(value).items():
+                out.setdefault(k, v)
+    return out
+
+
+def _colors_to_css(flat: dict) -> str:
+    lines = []
+    for name, aliases in THEME_ALIASES.items():
+        for alias in aliases:
+            value = flat.get(alias)
+            if value:
+                value = value if value.startswith("#") else "#" + value
+                if HEX_RE.match(value):
+                    lines.append(f"@define-color {name} {value};")
+                    break
+    if any(line.startswith("@define-color ane_fg") for line in lines):
+        lines += [
+            "@define-color ane_hairline alpha(@ane_fg, 0.11);",
+            "@define-color ane_highlight alpha(@ane_fg, 0.07);",
+            "@define-color ane_surface alpha(@ane_fg, 0.045);",
+            "@define-color ane_surface_hover alpha(@ane_fg, 0.08);",
+        ]
+    return "\n".join(lines)
+
+
+class Theme:
+    """Builds the full stylesheet and tells whether it changed since the last load."""
+
+    def __init__(self) -> None:
+        self.mode = "dark"
+        self._signature = None
+
+    def _candidates(self) -> list[Path]:
+        files = []
+        for d in OMARCHY_THEME_DIRS:
+            files += [d / "colors.toml", d / "spotifast.json", d / "ane-spotlight.css"]
+        files.append(CONFIG_DIR / "theme.css")
+        style = find_style_css()
+        if style:
+            files.append(style)
+        return files
+
+    def signature(self):
+        sig = []
+        for f in self._candidates():
+            try:
+                st = f.stat()  # follows the Omarchy "current/theme" symlink
+                sig.append((str(f.resolve()), st.st_mtime_ns, st.st_size))
+            except OSError:
+                pass
+        return tuple(sig)
+
+    def changed(self) -> bool:
+        return self.signature() != self._signature
+
+    def build(self) -> str:
+        self._signature = self.signature()
+        self.mode = "dark"
+        style = find_style_css()
+        parts = [style.read_text(encoding="utf-8", errors="replace") if style else FALLBACK_CSS]
+
+        theme_dir = next((d for d in OMARCHY_THEME_DIRS if d.is_dir()), None)
+        if theme_dir:
+            flat: dict = {}
+            toml_file = theme_dir / "colors.toml"
+            if toml_file.is_file():
+                try:
+                    import tomllib
+                    with toml_file.open("rb") as fh:
+                        flat.update(_flatten_colors(tomllib.load(fh)))
+                except Exception as exc:  # noqa: BLE001 - theme files are user data
+                    log("ignoring", toml_file, exc)
+            json_file = theme_dir / "spotifast.json"
+            if json_file.is_file():
+                try:
+                    flat.update(_flatten_colors(json.loads(json_file.read_text(encoding="utf-8"))))
+                except Exception as exc:  # noqa: BLE001
+                    log("ignoring", json_file, exc)
+            if str(flat.get("mode", "")).lower() == "light":
+                self.mode = "light"
+            css = _colors_to_css(flat)
+            if css:
+                parts.append("/* omarchy colors */\n" + css)
+            if self.mode == "light":
+                parts.append(LIGHT_CSS)
+            rendered = theme_dir / "ane-spotlight.css"
+            if rendered.is_file():
+                parts.append(rendered.read_text(encoding="utf-8", errors="replace"))
+
+        user = CONFIG_DIR / "theme.css"
+        if user.is_file():
+            parts.append(user.read_text(encoding="utf-8", errors="replace"))
+        return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Daemon IPC
+# ---------------------------------------------------------------------------
+
+class DaemonError(Exception):
+    pass
+
+
+class DaemonUnavailable(DaemonError):
+    """Socket missing or refusing connections (daemon down or still starting)."""
+
+
+class AneClient:
+    MAX_RESPONSE = 32 * 1024 * 1024
+
+    def __init__(self, path: Path) -> None:
+        self.path = str(path)
+
+    def call(self, payload: dict, timeout: float = 2.0) -> dict:
+        t0 = time.monotonic()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            try:
+                sock.connect(self.path)
+            except (FileNotFoundError, ConnectionRefusedError, PermissionError) as exc:
+                raise DaemonUnavailable(str(exc)) from exc
+            except OSError as exc:
+                raise DaemonUnavailable(str(exc)) from exc
+            sock.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode())
+            buf = bytearray()
+            while b"\n" not in buf:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) > self.MAX_RESPONSE:
+                    raise DaemonError("response too large")
+        except socket.timeout as exc:
+            raise DaemonError("daemon timed out") from exc
+        except (ConnectionResetError, BrokenPipeError) as exc:
+            raise DaemonUnavailable(str(exc)) from exc
+        finally:
+            sock.close()
+        line = bytes(buf).split(b"\n", 1)[0].strip()
+        if not line:
+            raise DaemonError("empty response")
+        try:
+            resp = json.loads(line)
+        except ValueError as exc:
+            raise DaemonError(f"bad JSON from daemon: {exc}") from exc
+        if not isinstance(resp, dict):
+            raise DaemonError("unexpected response")
+        resp["_rtt_ms"] = (time.monotonic() - t0) * 1000.0
+        return resp
+
+
+# ---------------------------------------------------------------------------
+# Results
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Result:
+    id: str = ""
+    title: str = ""
+    subtitle: str = ""
+    path: str = ""
+    category: str = "files"
+    mime: str = ""
+    score: float = 0.0
+    match_reason: str = ""
+    snippet: str = ""
+    thumb: str = ""
+    icon: str = ""
+    exec: str = ""
+    size_bytes: int | None = None
+    mtime: float | None = None
+
+    @classmethod
+    def from_json(cls, d: dict) -> "Result":
+        def s(key):
+            v = d.get(key)
+            return "" if v is None else str(v)
+
+        def num(key, kind):
+            try:
+                v = d.get(key)
+                return None if v is None else kind(v)
+            except (TypeError, ValueError):
+                return None
+
+        cat = s("category").lower() or "files"
+        if cat not in CATEGORY_KEYS:
+            cat = "files"
+        title = s("title") or (Path(s("path")).name if s("path") else s("id"))
+        return cls(
+            id=s("id"), title=title, subtitle=s("subtitle"), path=s("path"), category=cat,
+            mime=s("mime"), score=num("score", float) or 0.0, match_reason=s("match_reason"),
+            snippet=s("snippet"), thumb=s("thumb"), icon=s("icon"), exec=s("exec"),
+            size_bytes=num("size_bytes", int), mtime=num("mtime", float),
+        )
+
+
+_FIELD_CODE_RE = re.compile(r"%[fFuUdDnNickvm]")
+
+
+class LocalApps:
+    """Fallback app search over .desktop entries while the daemon is warming up."""
+
+    def __init__(self) -> None:
+        self._apps: list[tuple[str, str, Gio.AppInfo]] = []
+        self._loaded = 0.0
+
+    def _load(self) -> None:
+        if self._apps and time.monotonic() - self._loaded < 60:
+            return
+        apps = []
+        for info in Gio.AppInfo.get_all():
+            try:
+                if not info.should_show():
+                    continue
+                name = info.get_display_name() or info.get_name() or ""
+                extra = " ".join(filter(None, [
+                    info.get_description() or "",
+                    info.get_executable() or "",
+                    " ".join(info.get_keywords() or []) if isinstance(info, Gio.DesktopAppInfo) else "",
+                ]))
+                apps.append((name, extra.lower(), info))
+            except Exception:  # noqa: BLE001 - broken .desktop files
+                continue
+        self._apps = apps
+        self._loaded = time.monotonic()
+
+    @staticmethod
+    def _score(q: str, name: str, extra: str) -> float:
+        n = name.lower()
+        if not q:
+            return 0.5
+        if n == q:
+            return 1.0
+        if n.startswith(q):
+            return 0.95
+        if any(w.startswith(q) for w in re.split(r"[\s\-_.]+", n)):
+            return 0.88
+        if q in n:
+            return 0.78
+        if q in extra:
+            return 0.6
+        it = iter(n)
+        if all(ch in it for ch in q):
+            return 0.45
+        return 0.0
+
+    def search(self, query: str, limit: int) -> list[Result]:
+        self._load()
+        q = query.strip().lower()
+        scored = []
+        for name, extra, info in self._apps:
+            sc = self._score(q, name, extra)
+            if sc > 0:
+                scored.append((sc, name, info))
+        scored.sort(key=lambda t: (-t[0], t[1].lower()))
+        out = []
+        for sc, name, info in scored[:limit]:
+            icon = info.get_icon()
+            path = info.get_filename() if isinstance(info, Gio.DesktopAppInfo) else ""
+            out.append(Result(
+                id=info.get_id() or name, title=name,
+                subtitle=info.get_description() or (info.get_executable() or ""),
+                path=path or "", category="apps", score=sc, match_reason="Local fuzzy",
+                icon=icon.to_string() if icon else "", exec=info.get_commandline() or "",
+            ))
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Image loading (worker threads, textures handed back on the main loop)
+# ---------------------------------------------------------------------------
+
+def texture_from_pixbuf(pb: GdkPixbuf.Pixbuf) -> Gdk.Texture:
+    fmt = Gdk.MemoryFormat.R8G8B8A8 if pb.get_has_alpha() else Gdk.MemoryFormat.R8G8B8
+    return Gdk.MemoryTexture.new(pb.get_width(), pb.get_height(), fmt,
+                                 pb.read_pixel_bytes(), pb.get_rowstride())
+
+
+class ImageLoader:
+    def __init__(self) -> None:
+        self._pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="ane-img")
+        self._cache: OrderedDict = OrderedDict()
+        self._lock = threading.Lock()
+
+    def shutdown(self) -> None:
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+    def load(self, path: str, box: int, callback, square=False) -> None:
+        """callback(texture | None, (orig_w, orig_h) | None) on the main loop.
+
+        The image fits inside box x box, or with square=True is centre-cropped
+        to exactly box x box (list thumbnails).
+        """
+        if not path:
+            callback(None, None)
+            return
+        key = (path, box, square)
+        with self._lock:
+            hit = self._cache.get(key)
+            if hit is not None:
+                self._cache.move_to_end(key)
+        if hit is not None:
+            callback(*hit)
+            return
+
+        def work():
+            try:
+                info = GdkPixbuf.Pixbuf.get_file_info(path)
+                dims = (info[1], info[2]) if info and info[0] is not None and info[1] > 0 else None
+                if square and dims:
+                    k = box / min(dims)
+                    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                        path, max(box, round(dims[0] * k)), max(box, round(dims[1] * k)), False)
+                else:
+                    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, box, box, True)
+                pb = pb.apply_embedded_orientation() or pb
+                if square:
+                    side = min(pb.get_width(), pb.get_height())
+                    pb = pb.new_subpixbuf((pb.get_width() - side) // 2, (pb.get_height() - side) // 2,
+                                          side, side).copy()
+                result = (texture_from_pixbuf(pb), dims)
+            except Exception:  # noqa: BLE001 - unreadable / unsupported images
+                result = (None, None)
+            if result[0] is not None:
+                with self._lock:
+                    self._cache[key] = result
+                    while len(self._cache) > 320:
+                        self._cache.popitem(last=False)
+            GLib.idle_add(_call_once, callback, *result)
+
+        self._pool.submit(work)
+
+
+def _call_once(fn, *args):
+    try:
+        fn(*args)
+    except Exception as exc:  # noqa: BLE001 - never let a callback kill the loop
+        log("callback error:", repr(exc))
+    return GLib.SOURCE_REMOVE
+
+
+# ---------------------------------------------------------------------------
+# Small formatting / widget helpers
+# ---------------------------------------------------------------------------
+
+def human_size(n) -> str:
+    if n is None:
+        return "—"
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return "—"
+
+
+def human_time(ts) -> str:
+    if not ts:
+        return "—"
+    try:
+        t = time.localtime(float(ts))
+    except (OverflowError, ValueError, OSError):
+        return "—"
+    now = time.localtime()
+    if (t.tm_year, t.tm_yday) == (now.tm_year, now.tm_yday):
+        return time.strftime("Today %H:%M", t)
+    if t.tm_year == now.tm_year:
+        return time.strftime("%-d %b %H:%M", t)
+    return time.strftime("%-d %b %Y", t)
+
+
+def short_path(p: str) -> str:
+    home = str(HOME)
+    return "~" + p[len(home):] if p.startswith(home + "/") else p
+
+
+def pick_icon(names) -> str:
+    if isinstance(names, str):
+        names = (names,)
+    display = Gdk.Display.get_default()
+    if display is None:
+        return names[0]
+    theme = Gtk.IconTheme.get_for_display(display)
+    for name in names:
+        if name and theme.has_icon(name):
+            return name
+    return names[-1] if names else "image-missing"
+
+
+def label(text="", css=(), xalign=0.0, ellipsize=None, wrap=False, lines=0, **kw) -> Gtk.Label:
+    lab = Gtk.Label(label=text, xalign=xalign, **kw)
+    for c in css:
+        lab.add_css_class(c)
+    if ellipsize is not None:
+        lab.set_ellipsize(ellipsize)
+    if wrap:
+        lab.set_wrap(True)
+        lab.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+    if lines:
+        lab.set_lines(lines)
+    return lab
+
+
+def button(text=None, icon=None, css=("ane-btn",), toggle=False, cb=None) -> Gtk.Button:
+    btn = Gtk.ToggleButton() if toggle else Gtk.Button()
+    btn.set_focus_on_click(False)
+    for c in css:
+        btn.add_css_class(c)
+    if icon and text:
+        box = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
+        box.append(Gtk.Image(icon_name=pick_icon(icon)))
+        box.append(Gtk.Label(label=text))
+        btn.set_child(box)
+    elif icon:
+        btn.set_icon_name(pick_icon(icon))
+    else:
+        btn.set_label(text or "")
+    if cb:
+        btn.connect("toggled" if toggle else "clicked", lambda *_: cb())
+    return btn
+
+
+def busy_button(btn: Gtk.Button, busy: bool, text: str | None = None) -> None:
+    """Swap a button's content for spinner + text while an action runs."""
+    if busy:
+        if not hasattr(btn, "_ane_child"):
+            btn._ane_child = btn.get_child()
+        box = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
+        sp = Gtk.Spinner()
+        sp.start()
+        box.append(sp)
+        box.append(Gtk.Label(label=text or "Working…"))
+        btn.set_child(box)
+        btn.set_sensitive(False)
+    else:
+        child = getattr(btn, "_ane_child", None)
+        if child is not None:
+            btn.set_child(child)
+            del btn._ane_child
+        btn.set_sensitive(True)
+
+
+def block_context_menu(widget: Gtk.Widget) -> None:
+    """Swallow right-click so GtkText never opens its popover menu."""
+    g = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
+    g.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+    g.connect("pressed", lambda gest, *_: gest.set_state(Gtk.EventSequenceState.CLAIMED))
+    widget.add_controller(g)
+    lp = Gtk.GestureLongPress()
+    lp.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+    lp.connect("pressed", lambda gest, *_: gest.set_state(Gtk.EventSequenceState.CLAIMED))
+    widget.add_controller(lp)
+
+
+def dot(state="off") -> Gtk.Box:
+    d = Gtk.Box(valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
+    d.add_css_class("ane-dot")
+    d.add_css_class(state)
+    d._ane_state = state
+    return d
+
+
+def set_dot(d: Gtk.Box, state: str) -> None:
+    if getattr(d, "_ane_state", None) != state:
+        d.remove_css_class(d._ane_state)
+        d.add_css_class(state)
+        d._ane_state = state
+
+
+def rounded_frame(child: Gtk.Widget, css: str, w=-1, h=-1) -> Gtk.Box:
+    frame = Gtk.Box()
+    frame.add_css_class(css)
+    frame.set_overflow(Gtk.Overflow.HIDDEN)
+    frame.set_size_request(w, h)
+    child.set_hexpand(True)
+    child.set_vexpand(True)
+    frame.append(child)
+    return frame
+
+
+def picture(fit=Gtk.ContentFit.COVER) -> Gtk.Picture:
+    pic = Gtk.Picture()
+    pic.set_can_shrink(True)
+    if hasattr(pic, "set_content_fit"):
+        pic.set_content_fit(fit)
+    return pic
+
+
+# ---------------------------------------------------------------------------
+# Result row
+# ---------------------------------------------------------------------------
+
+class ResultRow(Gtk.ListBoxRow):
+    def __init__(self, result: Result, images: ImageLoader) -> None:
+        super().__init__()
+        self.result = result
+        self.add_css_class("ane-row")
+        self.set_focusable(False)
+
+        box = Gtk.Box(spacing=11)
+        self.set_child(box)
+
+        self.thumb = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self.thumb.add_css_class("ane-thumb")
+        self.thumb.set_overflow(Gtk.Overflow.HIDDEN)
+        self.thumb.set_size_request(36, 36)
+        self.thumb.set_hexpand(False)  # keep the centred icon's expand flags from leaking out
+        self.thumb.set_vexpand(False)
+        box.append(self.thumb)
+        self._set_icon()
+
+        src = result.thumb or (result.path if result.category == "images" else "")
+        if src and result.category in ("images", "videos", "docs", "files"):
+            images.load(src, 72, self._on_thumb, square=True)
+
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER, hexpand=True)
+        text.append(label(result.title, ("ane-row-title",), ellipsize=Pango.EllipsizeMode.END))
+        sub = result.subtitle or short_path(result.path) or result.match_reason
+        if sub:
+            text.append(label(sub, ("ane-row-sub",), ellipsize=Pango.EllipsizeMode.MIDDLE))
+        box.append(text)
+
+        if result.score > 0:
+            pct = max(0, min(100, round(result.score * 100)))
+            box.append(label(f"{pct}%", ("ane-match",), xalign=0.5, valign=Gtk.Align.CENTER))
+
+    def _set_icon(self) -> None:
+        r = self.result
+        if r.category == "apps":
+            self.thumb.add_css_class("app")
+            img = Gtk.Image(pixel_size=32)
+            if r.icon.startswith("/") and os.path.isfile(r.icon):
+                img.set_from_file(r.icon)
+            elif r.icon:
+                gicon = None
+                try:
+                    gicon = Gio.Icon.new_for_string(r.icon)
+                except GLib.Error:
+                    pass
+                if gicon is not None:
+                    img.set_from_gicon(gicon)
+                else:
+                    img.set_from_icon_name(pick_icon(("application-x-executable",)))
+            else:
+                img.set_from_icon_name(pick_icon(("application-x-executable", "application-x-executable-symbolic")))
+        else:
+            img = Gtk.Image(icon_name=pick_icon(CATEGORY_ICON.get(r.category, ("text-x-generic-symbolic",))),
+                            pixel_size=18)
+        img.set_hexpand(True)
+        img.set_vexpand(True)
+        self.thumb.append(img)
+
+    def _on_thumb(self, texture, _dims) -> None:
+        if texture is None:
+            return
+        child = self.thumb.get_first_child()
+        if child is not None:
+            self.thumb.remove(child)
+        # A square texture in a GtkImage stays exactly 36x36 (GtkPicture would
+        # ask for the texture's natural size and stretch the row).
+        img = Gtk.Image.new_from_paintable(texture)
+        img.set_pixel_size(36)
+        self.thumb.add_css_class("has-thumb")
+        self.thumb.append(img)
+
+
+# ---------------------------------------------------------------------------
+# The HUD window
+# ---------------------------------------------------------------------------
+
+class SpotlightWindow(Gtk.ApplicationWindow):
+    def __init__(self, app: "AneSpotlightApp") -> None:
+        super().__init__(application=app, title=APP_NAME)
+        self.app = app
+        self.images = app.images
+        self.layer_shell = False
+
+        self.query = ""
+        self.category = "all"
+        self.browse = False          # results pane open (query or explicit category)
+        self.panel = "spotlight"
+        self.results: list[Result] = []
+        self._search_gen = 0
+        self._preview_gen = 0
+        self._debounce_id = 0
+        self._status_id = 0
+        self._toast_id = 0
+        self._resize_tick = 0
+        self._resize_until = 0.0
+        self._syncing = False
+        self._resetting = False
+        self.status: dict = {}
+        self.daemon_up = None        # None = unknown, True / False after the first status call
+        self.tool_mode = "upscale"
+        self._tool_out = ""
+        self._dialog_open = False
+
+        self.add_css_class("ane-window")
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_default_size(GLASS_W + 2 * SHADOW_X, 1)
+        self._setup_layer_shell()
+        self._build()
+        self._install_keys()
+        self.connect("close-request", self._on_close_request)
+
+    # ---- surface ---------------------------------------------------------
+
+    def _setup_layer_shell(self) -> None:
+        if LayerShell is None or self.app.args.no_layer_shell:
+            return
+        try:
+            if not LayerShell.is_supported():
+                log("compositor has no wlr-layer-shell; using a floating window")
+                return
+        except Exception:  # noqa: BLE001 - older bindings without is_supported()
+            pass
+        LayerShell.init_for_window(self)
+        LayerShell.set_namespace(self, LAYER_NAMESPACE)
+        LayerShell.set_layer(self, LayerShell.Layer.OVERLAY)
+        LayerShell.set_anchor(self, LayerShell.Edge.TOP, True)
+        LayerShell.set_margin(self, LayerShell.Edge.TOP, max(0, TOP_MARGIN - SHADOW_TOP))
+        LayerShell.set_keyboard_mode(self, LayerShell.KeyboardMode.EXCLUSIVE)
+        LayerShell.set_exclusive_zone(self, -1)
+        self.layer_shell = True
+
+    def _kick_resize(self, duration=0.32) -> None:
+        """Let the surface follow the revealer animations, growing and shrinking."""
+        self._resize_until = max(self._resize_until, time.monotonic() + duration)
+        if not self._resize_tick:
+            self._resize_tick = self.add_tick_callback(self._on_resize_tick)
+
+    def _on_resize_tick(self, _widget, _clock) -> bool:
+        self.set_default_size(GLASS_W + 2 * SHADOW_X, 1)
+        if time.monotonic() > self._resize_until:
+            self._resize_tick = 0
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    # ---- layout ----------------------------------------------------------
+
+    def _build(self) -> None:
+        self.glass = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.glass.add_css_class("ane-glass")
+        self.glass.set_size_request(GLASS_W, -1)
+        self.glass.set_margin_start(SHADOW_X)
+        self.glass.set_margin_end(SHADOW_X)
+        self.glass.set_margin_top(SHADOW_TOP)
+        self.glass.set_margin_bottom(SHADOW_BOTTOM)
+        self.glass.set_valign(Gtk.Align.START)
+        self.set_child(self.glass)
+
+        self.glass.append(self._build_search_row())
+
+        self.strip_rev = self._revealer(self._build_strip())
+        self.glass.append(self.strip_rev)
+
+        self.results_rev = self._revealer(self._build_results())
+        self.glass.append(self.results_rev)
+
+        self.studio_rev = self._revealer(self._build_studio())
+        self.glass.append(self.studio_rev)
+
+        self.toast_rev = self._revealer(self._build_toast(), Gtk.RevealerTransitionType.SLIDE_UP, 160)
+        self.glass.append(self.toast_rev)
+
+        self._sync_layout(animate=False)
+
+    def _revealer(self, child, kind=Gtk.RevealerTransitionType.SLIDE_DOWN, ms=190) -> Gtk.Revealer:
+        rev = Gtk.Revealer(transition_type=kind, transition_duration=ms)
+        rev.set_child(child)
+        rev.connect("notify::child-revealed", lambda *_: self._kick_resize(0.05))
+        return rev
+
+    def _build_search_row(self) -> Gtk.Widget:
+        row = Gtk.Box(spacing=10)
+        row.add_css_class("ane-search-row")
+        row.set_size_request(-1, SEARCH_H - 2)
+
+        icon = Gtk.Image(icon_name=pick_icon(("system-search-symbolic", "edit-find-symbolic")),
+                         valign=Gtk.Align.CENTER)
+        icon.add_css_class("ane-search-icon")
+        row.append(icon)
+
+        self.entry = Gtk.Text(hexpand=True, valign=Gtk.Align.CENTER)
+        self.entry.set_placeholder_text(PLACEHOLDER)
+        self.entry.add_css_class("ane-search-entry")
+        self.entry.set_input_hints(Gtk.InputHints.NO_EMOJI | Gtk.InputHints.NO_SPELLCHECK)
+        if hasattr(self.entry, "set_enable_emoji_completion"):
+            self.entry.set_enable_emoji_completion(False)
+        self.entry.connect("changed", self._on_query_changed)
+        block_context_menu(self.entry)
+        row.append(self.entry)
+
+        self.badge = label("ANE", ("ane-badge",), xalign=0.5, valign=Gtk.Align.CENTER)
+        self.badge.set_visible(False)
+        row.append(self.badge)
+
+        self.clear_btn = button(icon=("edit-clear-symbolic", "window-close-symbolic"),
+                                css=("ane-icon-btn",), cb=self.clear_query)
+        self.clear_btn.set_valign(Gtk.Align.CENTER)
+        self.clear_btn.set_visible(False)
+        row.append(self.clear_btn)
+
+        self.mic_btn = button(icon=("audio-input-microphone-symbolic",), css=("ane-icon-btn",),
+                              cb=lambda: self.run_service_action("whisper_toggle"))
+        self.mic_btn.set_valign(Gtk.Align.CENTER)
+        row.append(self.mic_btn)
+
+        self.chip_btn = button(icon=("preferences-system-symbolic", "emblem-system-symbolic"),
+                               css=("ane-icon-btn",), toggle=True)
+        self.chip_btn.set_valign(Gtk.Align.CENTER)
+        self.chip_btn.connect("toggled", self._on_chip_toggled)
+        row.append(self.chip_btn)
+        return row
+
+    # ---- quick strip (empty-query landing) --------------------------------
+
+    def _build_strip(self) -> Gtk.Widget:
+        strip = Gtk.Box(spacing=8)
+        strip.add_css_class("ane-strip")
+
+        self.strip_dot = dot("off")
+        strip.append(self.strip_dot)
+        self.strip_label = label("Connecting to ANE…", ("ane-strip-label",),
+                                 ellipsize=Pango.EllipsizeMode.END, hexpand=True)
+        self.strip_label.set_max_width_chars(28)
+        strip.append(self.strip_label)
+        self.strip_progress = Gtk.ProgressBar(valign=Gtk.Align.CENTER)
+        self.strip_progress.add_css_class("ane-progress")
+        self.strip_progress.set_size_request(54, -1)
+        self.strip_progress.set_visible(False)
+        strip.append(self.strip_progress)
+
+        chips = Gtk.Box(spacing=4)
+        for key, name, icon in CATEGORIES[1:]:
+            chips.append(button(name, icon, css=("ane-chip",), cb=lambda k=key: self.browse_category(k)))
+        strip.append(chips)
+
+        sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+        sep.add_css_class("ane-sep")
+        sep.set_margin_top(6)
+        sep.set_margin_bottom(6)
+        strip.append(sep)
+
+        self.voice_pill = button("Voice Iso", ("audio-input-microphone-symbolic",),
+                                 css=("ane-pill",), toggle=True)
+        self.voice_pill.connect("toggled", self._on_voice_toggled)
+        strip.append(self.voice_pill)
+        self.dictate_pill = button("Dictate", ("input-keyboard-symbolic", "audio-input-microphone-symbolic"),
+                                   css=("ane-pill",), cb=lambda: self.run_service_action("whisper_toggle"))
+        strip.append(self.dictate_pill)
+        return strip
+
+    # ---- results + preview ----------------------------------------------
+
+    def _build_results(self) -> Gtk.Widget:
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+
+        filters = Gtk.Box(spacing=4)
+        filters.add_css_class("ane-filter-row")
+        self.filter_btns: dict[str, Gtk.ToggleButton] = {}
+        group = None
+        for key, name, icon in CATEGORIES:
+            btn = button(name, icon, css=("ane-filter",), toggle=True)
+            if group is None:
+                group = btn
+            else:
+                btn.set_group(group)
+            btn.connect("toggled", self._on_filter_toggled, key)
+            self.filter_btns[key] = btn
+            filters.append(btn)
+        self.count_label = label("", ("ane-count-label",), xalign=1.0, hexpand=True)
+        filters.append(self.count_label)
+        outer.append(filters)
+
+        sep = Gtk.Separator()
+        sep.add_css_class("ane-sep")
+        outer.append(sep)
+
+        split = Gtk.Box()
+        split.set_size_request(-1, SPLIT_H)
+        outer.append(split)
+
+        # left: warming banner over list / empty / loading
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        left.set_size_request(LIST_W, -1)
+        left.set_hexpand(False)
+        self.banner = label("", ("ane-banner",), wrap=True, max_width_chars=40)
+        self.banner.set_visible(False)
+        left.append(self.banner)
+        self.list_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=120,
+                                    vexpand=True)
+        left.append(self.list_stack)
+
+        list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+        self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.BROWSE)
+        self.listbox.add_css_class("ane-results")
+        self.listbox.set_activate_on_single_click(False)
+        self.listbox.set_can_focus(False)
+        self.listbox.connect("row-selected", self._on_row_selected)
+        self.listbox.connect("row-activated", lambda _lb, row: self.activate_result(row.result))
+        self.scroller.set_child(self.listbox)
+        list_box.append(self.scroller)
+        self.list_stack.add_named(list_box, "list")
+
+        self.list_empty_title = label("No results", ("ane-empty-title",), xalign=0.5,
+                                      ellipsize=Pango.EllipsizeMode.END, max_width_chars=34)
+        self.list_empty_hint = label("", ("ane-empty-hint",), xalign=0.5, wrap=True, max_width_chars=36,
+                                     justify=Gtk.Justification.CENTER)
+        self.list_stack.add_named(self._empty_state(("system-search-symbolic",), self.list_empty_title,
+                                                    self.list_empty_hint), "empty")
+        loading = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self.list_spinner = Gtk.Spinner()
+        loading.append(self.list_spinner)
+        self.list_stack.add_named(loading, "loading")
+        split.append(left)
+
+        vsep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+        vsep.add_css_class("ane-sep")
+        split.append(vsep)
+
+        # right: quick look
+        self.preview_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,
+                                       transition_duration=110, hexpand=True)
+        self.preview_stack.add_named(self._build_preview_none(), "none")
+        self.preview_stack.add_named(self._scrolled(self._build_preview_media()), "media")
+        self.preview_stack.add_named(self._scrolled(self._build_preview_doc()), "doc")
+        self.preview_stack.add_named(self._scrolled(self._build_preview_app()), "app")
+        split.append(self.preview_stack)
+        return outer
+
+    @staticmethod
+    def _scrolled(child) -> Gtk.ScrolledWindow:
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, hexpand=True)
+        sw.set_child(child)
+        return sw
+
+    @staticmethod
+    def _empty_state(icon, title_label, hint_label) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                      halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        box.set_margin_start(24)
+        box.set_margin_end(24)
+        img = Gtk.Image(icon_name=pick_icon(icon))
+        img.add_css_class("ane-empty-icon")
+        box.append(img)
+        box.append(title_label)
+        box.append(hint_label)
+        return box
+
+    def _build_preview_none(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
+                      halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        img = Gtk.Image(icon_name=pick_icon(("system-search-symbolic",)))
+        img.add_css_class("ane-empty-icon")
+        box.append(img)
+        box.append(label("Quick Look", ("ane-empty-title",), xalign=0.5))
+        grid = Gtk.Grid(column_spacing=10, row_spacing=7, halign=Gtk.Align.CENTER)
+        hints = (("↑ ↓", "Navigate"), ("⏎", "Open / launch"), ("Ctrl ⏎", "Reveal in folder"),
+                 ("Ctrl C", "Copy path"), ("Tab", "Next category"), ("Ctrl ,", "ANE Studio"),
+                 ("Esc", "Clear / close"))
+        for i, (keys, what) in enumerate(hints):
+            k = label(keys, ("ane-kbd",), xalign=0.5, halign=Gtk.Align.END)
+            grid.attach(k, 0, i, 1, 1)
+            grid.attach(label(what, ("ane-empty-hint",)), 1, i, 1, 1)
+        box.append(grid)
+        return box
+
+    def _meta_grid(self, keys) -> tuple[Gtk.Grid, dict]:
+        grid = Gtk.Grid(column_spacing=18, row_spacing=8, column_homogeneous=True)
+        vals = {}
+        for i, key in enumerate(keys):
+            cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            cell.append(label(key.upper(), ("ane-meta-key",)))
+            v = label("—", ("ane-meta-val",), ellipsize=Pango.EllipsizeMode.END)
+            cell.append(v)
+            grid.attach(cell, i % 2, i // 2, 1, 1)
+            vals[key] = v
+        return grid, vals
+
+    def _build_preview_media(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.add_css_class("ane-preview")
+
+        overlay = Gtk.Overlay()
+        self.media_pic = picture(Gtk.ContentFit.CONTAIN)
+        overlay.set_child(self.media_pic)
+        self.media_spinner = Gtk.Spinner(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        overlay.add_overlay(self.media_spinner)
+        self.media_fallback = Gtk.Image(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self.media_fallback.add_css_class("ane-empty-icon")
+        overlay.add_overlay(self.media_fallback)
+        self.media_badge = label("VIDEO", ("ane-media-badge",), halign=Gtk.Align.START, valign=Gtk.Align.START)
+        overlay.add_overlay(self.media_badge)
+        box.append(rounded_frame(overlay, "ane-media", -1, 190))
+
+        self.media_title = label("", ("ane-preview-title",), ellipsize=Pango.EllipsizeMode.MIDDLE)
+        box.append(self.media_title)
+        self.media_reason = label("", ("ane-preview-sub",), ellipsize=Pango.EllipsizeMode.END)
+        box.append(self.media_reason)
+
+        grid, self.media_meta = self._meta_grid(("Dimensions", "Size", "Modified", "Match"))
+        box.append(grid)
+
+        actions = Gtk.Box(spacing=6, homogeneous=False)
+        actions.append(button("Open", ("document-open-symbolic",), cb=lambda: self.activate_result(self._current())))
+        actions.append(button("Reveal", ("folder-open-symbolic", "folder-symbolic"),
+                              cb=lambda: self.activate_result(self._current(), reveal=True)))
+        self.upscale_btn = button("2× ANE Upscale", ("zoom-in-symbolic",), css=("ane-btn", "ane"),
+                                  cb=lambda: self.run_media_action("upscale"))
+        self.blur_btn = button("ANE Blur BG", ("weather-fog-symbolic", "image-x-generic-symbolic"),
+                               css=("ane-btn", "ane"), cb=lambda: self.run_media_action("bg_blur"))
+        actions.append(self.upscale_btn)
+        actions.append(self.blur_btn)
+        box.append(actions)
+
+        self.media_result = label("", ("ane-result-line",), ellipsize=Pango.EllipsizeMode.MIDDLE)
+        self.media_result.set_visible(False)
+        box.append(self.media_result)
+        return box
+
+    def _build_preview_doc(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.add_css_class("ane-preview")
+        head = Gtk.Box(spacing=12)
+        self.doc_icon = Gtk.Image(pixel_size=40, valign=Gtk.Align.CENTER)
+        head.append(self.doc_icon)
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER, hexpand=True)
+        self.doc_title = label("", ("ane-preview-title",), ellipsize=Pango.EllipsizeMode.MIDDLE)
+        self.doc_path = label("", ("ane-preview-sub",), ellipsize=Pango.EllipsizeMode.MIDDLE)
+        titles.append(self.doc_title)
+        titles.append(self.doc_path)
+        head.append(titles)
+        box.append(head)
+
+        snip_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        snip_scroll.set_size_request(-1, 168)
+        self.doc_snippet = label("", wrap=True, yalign=0.0)
+        snip_scroll.set_child(self.doc_snippet)
+        box.append(rounded_frame(snip_scroll, "ane-snippet"))
+
+        grid, self.doc_meta = self._meta_grid(("Size", "Modified", "Match", "Type"))
+        box.append(grid)
+
+        actions = Gtk.Box(spacing=6)
+        actions.append(button("Open", ("document-open-symbolic",), css=("ane-btn", "accent"),
+                              cb=lambda: self.activate_result(self._current())))
+        actions.append(button("Reveal", ("folder-open-symbolic", "folder-symbolic"),
+                              cb=lambda: self.activate_result(self._current(), reveal=True)))
+        actions.append(button("Copy Path", ("edit-copy-symbolic",), cb=self.copy_path))
+        box.append(actions)
+        return box
+
+    def _build_preview_app(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, valign=Gtk.Align.CENTER)
+        box.add_css_class("ane-preview")
+        self.app_icon = Gtk.Image(pixel_size=96, halign=Gtk.Align.CENTER)
+        self.app_icon.add_css_class("ane-app-icon")
+        box.append(self.app_icon)
+        self.app_title = label("", ("ane-app-title",), xalign=0.5, ellipsize=Pango.EllipsizeMode.END)
+        box.append(self.app_title)
+        self.app_desc = label("", ("ane-preview-sub",), xalign=0.5, wrap=True, lines=3,
+                              justify=Gtk.Justification.CENTER, ellipsize=Pango.EllipsizeMode.END)
+        box.append(self.app_desc)
+        self.app_exec = label("", ("ane-preview-sub", "mono"), xalign=0.5, ellipsize=Pango.EllipsizeMode.MIDDLE)
+        box.append(self.app_exec)
+        self.app_match = label("", ("ane-match",), xalign=0.5, halign=Gtk.Align.CENTER)
+        box.append(self.app_match)
+        launch = button("Launch App", ("media-playback-start-symbolic",), css=("ane-btn", "accent"),
+                        cb=lambda: self.activate_result(self._current()))
+        launch.set_halign(Gtk.Align.CENTER)
+        launch.set_margin_top(6)
+        box.append(launch)
+        return box
+
+    # ---- ANE Studio -------------------------------------------------------
+
+    def _card(self, title, icon, subtitle="") -> tuple[Gtk.Box, Gtk.Box, Gtk.Box, Gtk.Label]:
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.add_css_class("ane-card")
+        head = Gtk.Box(spacing=8)
+        img = Gtk.Image(icon_name=pick_icon(icon), valign=Gtk.Align.CENTER)
+        img.add_css_class("ane-card-icon")
+        head.append(img)
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, valign=Gtk.Align.CENTER)
+        titles.append(label(title, ("ane-card-title",), ellipsize=Pango.EllipsizeMode.END))
+        sub = label(subtitle, ("ane-card-sub",), ellipsize=Pango.EllipsizeMode.END)
+        titles.append(sub)
+        head.append(titles)
+        right = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        head.append(right)
+        card.append(head)
+        return card, head, right, sub
+
+    def _build_studio(self) -> Gtk.Widget:
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        sw.set_size_request(-1, STUDIO_H)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        root.add_css_class("ane-studio")
+        sw.set_child(root)
+
+        header = Gtk.Box(spacing=8)
+        header.append(label("ANE Studio", ("ane-studio-title",)))
+        self.studio_backend = label("", ("ane-card-sub",), hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        header.append(self.studio_backend)
+        header.append(label("Esc", ("ane-kbd",)))
+        header.append(label("back to search", ("ane-card-sub",)))
+        root.append(header)
+
+        # Clipstral
+        card, _head, right, self.clip_sub = self._card(
+            "Mistral Clipstral", ("system-search-symbolic",), "H16 ANE + Vulkan multimodal index")
+        self.clip_dot = dot("off")
+        right.append(self.clip_dot)
+        self.clip_state = label("Offline", ("ane-card-sub",))
+        right.append(self.clip_state)
+        self.reindex_btn = button("Re-index Now", ("view-refresh-symbolic",),
+                                  cb=lambda: self.run_service_action("reindex", self.reindex_btn))
+        right.append(self.reindex_btn)
+        tiles = Gtk.Box(spacing=6, homogeneous=True)
+        self.count_labels: dict[str, Gtk.Label] = {}
+        for key, name, _icon in CATEGORIES[1:]:
+            tile = Gtk.Button()
+            tile.set_focus_on_click(False)
+            tile.add_css_class("ane-tile")
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            num = label("—", ("ane-tile-num",), xalign=0.5)
+            col.append(num)
+            col.append(label(name, ("ane-tile-cap",), xalign=0.5))
+            tile.set_child(col)
+            tile.connect("clicked", lambda _b, k=key: self.browse_category(k))
+            self.count_labels[key] = num
+            tiles.append(tile)
+        card.append(tiles)
+        self.clip_progress_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.clip_progress = Gtk.ProgressBar()
+        self.clip_progress.add_css_class("ane-progress")
+        self.clip_progress_box.append(self.clip_progress)
+        self.clip_current = label("", ("ane-card-sub", "mono"), ellipsize=Pango.EllipsizeMode.MIDDLE)
+        self.clip_progress_box.append(self.clip_current)
+        self.clip_progress_box.set_visible(False)
+        card.append(self.clip_progress_box)
+        root.append(card)
+
+        # Services row: voice isolation, whisper, webcam denoiser
+        services = Gtk.Box(spacing=10, homogeneous=True)
+
+        card, _h, right, self.voice_sub = self._card("Voice Isolation", ("audio-input-microphone-symbolic",),
+                                                      "PipeWire · ANE Voice Isolated Mic")
+        self.voice_switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.voice_switch.set_focus_on_click(False)
+        self.voice_switch.connect("notify::active", self._on_voice_switch)
+        right.append(self.voice_switch)
+        self.voice_state = label("ane-voice-isolate.service", ("ane-card-sub", "mono"),
+                                 ellipsize=Pango.EllipsizeMode.END)
+        card.append(self.voice_state)
+        services.append(card)
+
+        card, _h, right, self.whisper_sub = self._card("Whisper Dictation", ("input-keyboard-symbolic",
+                                                                             "audio-input-microphone-symbolic"),
+                                                        "Ready")
+        self.whisper_btn = button("Start", ("media-record-symbolic", "media-playback-start-symbolic"),
+                                  cb=lambda: self.run_service_action("whisper_toggle"))
+        right.append(self.whisper_btn)
+        hot = Gtk.Box(spacing=6)
+        self.whisper_dot = dot("off")
+        hot.append(self.whisper_dot)
+        self.whisper_hotkey = label("Super+H / Alt+Space", ("ane-card-sub", "mono"), ellipsize=Pango.EllipsizeMode.END)
+        hot.append(self.whisper_hotkey)
+        card.append(hot)
+        services.append(card)
+
+        card, _h, right, self.cam_sub = self._card("Webcam Denoiser", ("camera-web-symbolic", "camera-photo-symbolic"),
+                                                   "Offline")
+        self.cam_dot = dot("off")
+        right.append(self.cam_dot)
+        self.cam_models = label("VGA / 720p / 1080p H16 ANE", ("ane-card-sub", "mono"),
+                                ellipsize=Pango.EllipsizeMode.END)
+        card.append(self.cam_models)
+        services.append(card)
+        root.append(services)
+
+        root.append(self._build_image_tools())
+        return sw
+
+    def _build_image_tools(self) -> Gtk.Widget:
+        card, _head, right, self.tool_sub = self._card(
+            "Quick Image Tools", ("image-x-generic-symbolic",), "Drop an image or choose one")
+        seg = Gtk.Box(spacing=2)
+        seg.add_css_class("ane-seg-box")
+        self.seg_upscale = button("2× Upscale", css=("ane-seg",), toggle=True)
+        self.seg_blur = button("Blur BG", css=("ane-seg",), toggle=True)
+        self.seg_blur.set_group(self.seg_upscale)
+        self.seg_upscale.set_active(True)
+        self.seg_upscale.connect("toggled", lambda b: b.get_active() and self._set_tool_mode("upscale"))
+        self.seg_blur.connect("toggled", lambda b: b.get_active() and self._set_tool_mode("bg_blur"))
+        seg.append(self.seg_upscale)
+        seg.append(self.seg_blur)
+        right.append(seg)
+
+        body = Gtk.Box(spacing=10)
+        self.dropzone = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                                valign=Gtk.Align.FILL)
+        self.dropzone.add_css_class("ane-dropzone")
+        self.dropzone.set_size_request(200, -1)
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                        valign=Gtk.Align.CENTER, vexpand=True)
+        self.drop_icon = Gtk.Image(icon_name=pick_icon(("insert-image-symbolic", "image-x-generic-symbolic")))
+        inner.append(self.drop_icon)
+        inner.append(label("Drop image here", ("ane-card-sub",), xalign=0.5))
+        choose = button("Choose Image…", ("document-open-symbolic",), cb=self.choose_image)
+        choose.set_halign(Gtk.Align.CENTER)
+        inner.append(choose)
+        self.dropzone.append(inner)
+        body.append(self.dropzone)
+
+        target = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        target.set_gtypes([Gdk.FileList, Gio.File, GObject.TYPE_STRING])
+        target.connect("drop", self._on_drop)
+        target.connect("enter", lambda *_: (self.dropzone.add_css_class("hover"), Gdk.DragAction.COPY)[1])
+        target.connect("leave", lambda *_: self.dropzone.remove_css_class("hover"))
+        card.add_controller(target)
+
+        ba = Gtk.Box(spacing=8, hexpand=True)
+        self.before_pic = picture(Gtk.ContentFit.CONTAIN)
+        self.after_pic = picture(Gtk.ContentFit.CONTAIN)
+        self.after_spinner = Gtk.Spinner(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        for caption, pic, extra in (("BEFORE", self.before_pic, None), ("AFTER", self.after_pic, self.after_spinner)):
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
+            cap = label(caption, ("ane-ba-caption",))
+            col.append(cap)
+            ov = Gtk.Overlay()
+            ov.set_child(pic)
+            if extra is not None:
+                ov.add_overlay(extra)
+            col.append(rounded_frame(ov, "ane-ba-frame", -1, 84))
+            ba.append(col)
+            if caption == "AFTER":
+                self.after_caption = cap
+        body.append(ba)
+        card.append(body)
+
+        foot = Gtk.Box(spacing=6)
+        self.tool_result = label("", ("ane-result-line",), hexpand=True, ellipsize=Pango.EllipsizeMode.MIDDLE)
+        foot.append(self.tool_result)
+        self.tool_open = button("Open", ("document-open-symbolic",), cb=lambda: self._open_path(self._tool_out))
+        self.tool_reveal = button("Reveal", ("folder-open-symbolic", "folder-symbolic"),
+                                  cb=lambda: self._reveal_path(self._tool_out))
+        self.tool_open.set_visible(False)
+        self.tool_reveal.set_visible(False)
+        foot.append(self.tool_open)
+        foot.append(self.tool_reveal)
+        foot.set_visible(False)  # appears with the first result
+        self.tool_foot = foot
+        card.append(foot)
+        return card
+
+    def _build_toast(self) -> Gtk.Widget:
+        self.toast_box = Gtk.Box(spacing=8)
+        self.toast_box.add_css_class("ane-toast")
+        self.toast_icon = Gtk.Image()
+        self.toast_box.append(self.toast_icon)
+        self.toast_label = label("", hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        self.toast_box.append(self.toast_label)
+        return self.toast_box
+
+    # ---- layout state ----------------------------------------------------
+
+    def _sync_layout(self, animate=True) -> None:
+        studio = self.panel == "studio"
+        expanded = not studio and self.browse
+        landing = not studio and not expanded and not self.app.args.compact
+        for rev, on in ((self.strip_rev, landing), (self.results_rev, expanded), (self.studio_rev, studio)):
+            if not animate:
+                d = rev.get_transition_duration()
+                rev.set_transition_duration(0)
+                rev.set_reveal_child(on)
+                rev.set_transition_duration(d)
+            else:
+                rev.set_reveal_child(on)
+        self._syncing = True
+        self.chip_btn.set_active(studio)
+        self._syncing = False
+        self._kick_resize(0.05 if not animate else 0.34)
+
+    def set_panel(self, panel: str) -> None:
+        panel = "studio" if panel == "studio" else "spotlight"
+        if panel == self.panel:
+            return
+        self.panel = panel
+        self._sync_layout()
+        if panel == "studio":
+            self.refresh_status()
+        self.entry.grab_focus()
+
+    def _on_chip_toggled(self, btn) -> None:
+        if self._syncing:
+            return
+        self.set_panel("studio" if btn.get_active() else "spotlight")
+
+    # ---- query / categories ---------------------------------------------
+
+    def _on_query_changed(self, _entry) -> None:
+        self.query = self.entry.get_text()
+        has_text = bool(self.query.strip())
+        self.clear_btn.set_visible(bool(self.query))
+        if self._resetting:
+            return
+        if has_text and self.panel == "studio":
+            self.panel = "spotlight"
+        if has_text:
+            self.browse = True
+        elif self.category == "all":
+            self.browse = False
+        self._sync_layout()
+        self._schedule_search()
+
+    def clear_query(self) -> None:
+        self.entry.set_text("")
+        self.entry.grab_focus()
+
+    def set_category(self, key: str, browse=True) -> None:
+        if key not in CATEGORY_KEYS:
+            return
+        self.category = key
+        self._syncing = True
+        self.filter_btns[key].set_active(True)
+        self._syncing = False
+        if browse:
+            self.browse = True
+            if self.panel == "studio":
+                self.panel = "spotlight"
+        self._sync_layout()
+        self._schedule_search(immediate=True)
+
+    def browse_category(self, key: str) -> None:
+        self.set_category(key)
+        self.entry.grab_focus()
+
+    def cycle_category(self, delta: int) -> None:
+        idx = CATEGORY_KEYS.index(self.category)
+        if not self.browse and delta > 0:
+            idx = 0  # first Tab from the landing view selects "Apps"
+        self.set_category(CATEGORY_KEYS[(idx + delta) % len(CATEGORY_KEYS)])
+
+    def _on_filter_toggled(self, btn, key) -> None:
+        if self._syncing or not btn.get_active():
+            return
+        self.category = key
+        self.browse = True
+        self._sync_layout()
+        self._schedule_search(immediate=True)
+        self.entry.grab_focus()
+
+    # ---- search ----------------------------------------------------------
+
+    def _schedule_search(self, immediate=False) -> None:
+        if self._debounce_id:
+            GLib.source_remove(self._debounce_id)
+            self._debounce_id = 0
+        if not self.browse:
+            self._search_gen += 1
+            return
+        if immediate:
+            self._do_search()
+        else:
+            self._debounce_id = GLib.timeout_add(DEBOUNCE_MS, self._debounce_fire)
+
+    def _debounce_fire(self) -> bool:
+        self._debounce_id = 0
+        self._do_search()
+        return GLib.SOURCE_REMOVE
+
+    def _do_search(self) -> None:
+        self._search_gen += 1
+        gen = self._search_gen
+        query, category = self.query.strip(), self.category
+        self.badge.add_css_class("busy")
+        if not self.results:
+            self.list_spinner.start()
+            self.list_stack.set_visible_child_name("loading")
+        payload = {"op": "search", "query": query, "category": category, "limit": SEARCH_LIMIT}
+        self.app.ipc(payload, lambda resp, err: self._on_search(gen, query, category, resp, err), timeout=2.5)
+
+    def _on_search(self, gen, query, category, resp, err) -> None:
+        if gen != self._search_gen:
+            return
+        self.badge.remove_css_class("busy")
+        self.list_spinner.stop()
+        if err is None and resp.get("ok"):
+            results = [Result.from_json(r) for r in resp.get("results") or [] if isinstance(r, dict)]
+            ms = resp.get("query_ms")
+            ms = float(ms) if isinstance(ms, (int, float)) else resp.get("_rtt_ms", 0.0)
+            self._set_badge(ms, local=False)
+            self.banner.set_visible(False)
+            self._show_results(results, query, category, resp.get("mode") or "")
+            return
+
+        # Daemon down / warming / errored: local app search keeps the launcher useful.
+        t0 = time.monotonic()
+        results = self.app.local_apps.search(query, SEARCH_LIMIT) if category in ("all", "apps") else []
+        self._set_badge((time.monotonic() - t0) * 1000.0, local=True)
+        if isinstance(err, DaemonUnavailable) or err is None:
+            if not self.app.socket_exists():
+                text = "ANE daemon offline — showing local apps only."
+            elif err is not None:
+                text = "ANE daemon starting… — showing local apps only."
+            else:
+                why = resp.get("message") or resp.get("error") or "warming up"
+                text = f"ANE daemon {why} — showing local apps only."
+        else:
+            text = f"ANE daemon error ({err}) — showing local apps only."
+        self.banner.set_text(text)
+        self.banner.set_visible(True)
+        self._show_results(results, query, category, "local")
+
+    def _set_badge(self, ms: float, local: bool) -> None:
+        backend = "LOCAL" if local else "ANE"
+        txt = "<1 ms" if ms < 1 else f"{ms:.0f} ms"
+        self.badge.set_text(f"{backend} · {txt}")
+        if local:
+            self.badge.add_css_class("local")
+        else:
+            self.badge.remove_css_class("local")
+        self.badge.set_visible(True)
+
+    def _show_results(self, results, query, category, mode) -> None:
+        self.results = results
+        self.listbox.remove_all()
+        for r in results:
+            self.listbox.append(ResultRow(r, self.images))
+        n = len(results)
+        mode_txt = f" · {mode}" if mode and mode != "local" else ""
+        self.count_label.set_text(f"{n} result{'s' if n != 1 else ''}{mode_txt}" if n else "")
+        if n:
+            self.list_stack.set_visible_child_name("list")
+            first = self.listbox.get_row_at_index(0)
+            self.listbox.select_row(first)
+            self.scroller.get_vadjustment().set_value(0)
+        else:
+            what = CATEGORY_KEYS.index(category)
+            cat_name = CATEGORIES[what][1].lower() if category != "all" else "anything"
+            if query:
+                self.list_empty_title.set_text(f"No {cat_name if category != 'all' else 'results'} for “{query}”")
+                self.list_empty_hint.set_text("Try another word, or Tab to change the category.")
+            else:
+                self.list_empty_title.set_text(f"No recent {cat_name}")
+                self.list_empty_hint.set_text("Start typing to search with Clipstral.")
+            self.list_stack.set_visible_child_name("empty" if not self.banner.get_visible() else "list")
+            self.preview_stack.set_visible_child_name("none")
+
+    # ---- selection / preview ----------------------------------------------
+
+    def _current(self) -> Result | None:
+        row = self.listbox.get_selected_row()
+        return row.result if row is not None else None
+
+    def move_selection(self, delta: int) -> None:
+        n = len(self.results)
+        if not n:
+            return
+        row = self.listbox.get_selected_row()
+        idx = row.get_index() if row is not None else -1
+        new = max(0, min(n - 1, idx + delta if idx >= 0 else 0))
+        target = self.listbox.get_row_at_index(new)
+        if target is not None:
+            self.listbox.select_row(target)
+            self._scroll_to(target)
+
+    def _scroll_to(self, row) -> None:
+        adj = self.scroller.get_vadjustment()
+        y = None
+        try:
+            ok, pt = row.compute_point(self.listbox, Graphene.Point())
+            if ok:
+                y = pt.y
+        except (AttributeError, TypeError):
+            res = row.translate_coordinates(self.listbox, 0, 0)
+            if res and res[0]:
+                y = res[2]
+        if y is None:
+            return
+        h = row.get_height()
+        top, page = adj.get_value(), adj.get_page_size()
+        if y < top:
+            adj.set_value(max(0, y - 6))
+        elif y + h > top + page:
+            adj.set_value(y + h - page + 6)
+
+    def _on_row_selected(self, _lb, row) -> None:
+        self._preview_gen += 1
+        if row is None:
+            self.preview_stack.set_visible_child_name("none")
+            return
+        r = row.result
+        if r.category == "apps":
+            self._preview_app(r)
+        elif r.category in ("images", "videos"):
+            self._preview_media(r)
+        else:
+            self._preview_doc(r)
+
+    def _stat(self, r: Result):
+        size, mtime = r.size_bytes, r.mtime
+        if (size is None or mtime is None) and r.path:
+            try:
+                st = os.stat(r.path)
+                size = st.st_size if size is None else size
+                mtime = st.st_mtime if mtime is None else mtime
+            except OSError:
+                pass
+        return size, mtime
+
+    def _preview_media(self, r: Result) -> None:
+        gen = self._preview_gen
+        self.preview_stack.set_visible_child_name("media")
+        self.media_title.set_text(r.title)
+        self.media_reason.set_text(r.match_reason or short_path(r.path))
+        size, mtime = self._stat(r)
+        self.media_meta["Size"].set_text(human_size(size))
+        self.media_meta["Modified"].set_text(human_time(mtime))
+        self.media_meta["Match"].set_text(f"{round(r.score * 100)}%" if r.score else "—")
+        self.media_meta["Dimensions"].set_text("…")
+        self.media_badge.set_visible(r.category == "videos")
+        self.media_result.set_visible(False)
+        self.media_pic.set_paintable(None)
+        self.media_fallback.set_visible(False)
+        self.media_spinner.start()
+        self.media_spinner.set_visible(True)
+
+        def done(texture, dims):
+            if gen != self._preview_gen:
+                return
+            self.media_spinner.stop()
+            self.media_spinner.set_visible(False)
+            if texture is not None:
+                self.media_pic.set_paintable(texture)
+            else:
+                self.media_fallback.set_from_icon_name(pick_icon(CATEGORY_ICON[r.category]))
+                self.media_fallback.set_visible(True)
+            ok_dims = dims and r.category == "images"
+            self.media_meta["Dimensions"].set_text(f"{dims[0]} × {dims[1]}" if ok_dims else "—")
+
+        src = r.path if r.category == "images" else r.thumb
+        self.images.load(src or r.thumb, 760, done)
+
+    def _preview_doc(self, r: Result) -> None:
+        self.preview_stack.set_visible_child_name("doc")
+        self.doc_title.set_text(r.title)
+        self.doc_path.set_text(short_path(r.path) or r.subtitle)
+        gicon = None
+        mime = r.mime or (Gio.content_type_guess(r.path, None)[0] if r.path else "")
+        if mime:
+            try:
+                gicon = Gio.content_type_get_icon(mime)
+            except Exception:  # noqa: BLE001
+                gicon = None
+        if gicon is not None:
+            self.doc_icon.set_from_gicon(gicon)
+        else:
+            self.doc_icon.set_from_icon_name(pick_icon(CATEGORY_ICON.get(r.category, ("text-x-generic-symbolic",))))
+        snippet = r.snippet.strip() or r.match_reason or "No text preview."
+        self.doc_snippet.set_text(snippet[:4000])
+        size, mtime = self._stat(r)
+        self.doc_meta["Size"].set_text(human_size(size))
+        self.doc_meta["Modified"].set_text(human_time(mtime))
+        self.doc_meta["Match"].set_text(f"{round(r.score * 100)}%" if r.score else "—")
+        self.doc_meta["Type"].set_text(Gio.content_type_get_description(mime) if mime else "—")
+
+    def _preview_app(self, r: Result) -> None:
+        self.preview_stack.set_visible_child_name("app")
+        if r.icon.startswith("/") and os.path.isfile(r.icon):
+            self.app_icon.set_from_file(r.icon)
+        else:
+            gicon = None
+            if r.icon:
+                try:
+                    gicon = Gio.Icon.new_for_string(r.icon)
+                except GLib.Error:
+                    gicon = None
+            if gicon is not None:
+                self.app_icon.set_from_gicon(gicon)
+            else:
+                self.app_icon.set_from_icon_name(pick_icon(("application-x-executable",
+                                                            "application-x-executable-symbolic")))
+        self.app_title.set_text(r.title)
+        self.app_desc.set_text(r.snippet or r.subtitle or "Application")
+        self.app_exec.set_text(_FIELD_CODE_RE.sub("", r.exec).strip())
+        self.app_exec.set_visible(bool(r.exec))
+        self.app_match.set_text(r.match_reason or (f"{round(r.score * 100)}%" if r.score else ""))
+        self.app_match.set_visible(bool(r.match_reason or r.score))
+
+    # ---- actions -----------------------------------------------------------
+
+    def activate_result(self, r: Result | None, reveal=False) -> None:
+        if r is None:
+            r = self.results[0] if self.results else None
+        if r is None:
+            return
+        self.app.open_result(r, reveal)
+        self.app.dismiss()
+
+    def copy_path(self) -> None:
+        r = self._current()
+        if r is None:
+            return
+        text = r.path or r.exec or r.title
+        self.get_clipboard().set_content(Gdk.ContentProvider.new_for_value(text))
+        self.toast(f"Copied {short_path(text)}", "ok")
+
+    def run_media_action(self, action: str) -> None:
+        r = self._current()
+        if r is None or not r.path:
+            return
+        btn = self.upscale_btn if action == "upscale" else self.blur_btn
+        busy_button(btn, True, "Upscaling…" if action == "upscale" else "Blurring…")
+        self.media_result.set_visible(False)
+        gen = self._preview_gen
+
+        def done(resp, err):
+            busy_button(btn, False)
+            ok, text, out, ms = self._action_outcome(resp, err)
+            if gen == self._preview_gen:
+                self.media_result.set_text(text + (f" → {short_path(out)}" if out else ""))
+                if ok:
+                    self.media_result.remove_css_class("error")
+                else:
+                    self.media_result.add_css_class("error")
+                self.media_result.set_visible(True)
+            self.toast(text, "ok" if ok else "error")
+
+        self.app.ipc({"op": "action", "action": action, "path": r.path}, done, timeout=180)
+
+    @staticmethod
+    def _action_outcome(resp, err):
+        if err is not None:
+            return False, f"ANE daemon unavailable ({err})", "", 0
+        ok = bool(resp.get("ok"))
+        ms = resp.get("ane_ms", resp.get("elapsed_ms", resp.get("ms")))
+        ms = float(ms) if isinstance(ms, (int, float)) else resp.get("_rtt_ms", 0.0)
+        msg = (resp.get("message") or "").strip()
+        out = resp.get("out_path") or ""
+        if ok:
+            text = f"Done in {ms:.0f} ms" + (f" · {msg}" if msg and len(msg) < 48 else "")
+        else:
+            text = msg or resp.get("error") or "Action failed"
+        return ok, text, out, ms
+
+    def run_service_action(self, action: str, btn: Gtk.Button | None = None) -> None:
+        if btn is not None:
+            busy_button(btn, True)
+        if action == "whisper_toggle" and self.daemon_up:  # optimistic, the status poll settles it
+            rec = not self._whisper_recording()
+            self._apply_whisper(rec)
+
+        def done(resp, err):
+            if btn is not None:
+                busy_button(btn, False)
+            ok, text, _out, _ms = self._action_outcome(resp, err)
+            if ok and resp.get("text") and action == "whisper_toggle":
+                self.entry.set_text(self.entry.get_text() + str(resp["text"]))
+                self.entry.set_position(-1)
+            if not ok or action != "whisper_toggle":
+                self.toast(resp.get("message") if ok and resp.get("message") else text, "ok" if ok else "error")
+            self.refresh_status(soon=True)
+
+        self.app.ipc({"op": "action", "action": action}, done, timeout=30)
+
+    def _on_voice_toggled(self, btn) -> None:
+        if self._syncing:
+            return
+        self._set_voice_ui(btn.get_active())
+        self.run_service_action("toggle_voice_isolate")
+
+    def _on_voice_switch(self, sw, _pspec) -> None:
+        if self._syncing:
+            return
+        self._set_voice_ui(sw.get_active())
+        self.run_service_action("toggle_voice_isolate")
+
+    def _set_voice_ui(self, on: bool) -> None:
+        self._syncing = True
+        self.voice_pill.set_active(on)
+        self.voice_switch.set_active(on)
+        self._syncing = False
+
+    # ---- image tools --------------------------------------------------------
+
+    def _set_tool_mode(self, mode: str) -> None:
+        self.tool_mode = mode
+
+    def _on_drop(self, _target, value, _x, _y) -> bool:
+        self.dropzone.remove_css_class("hover")
+        path = None
+        if isinstance(value, Gdk.FileList):
+            files = value.get_files()
+            path = files[0].get_path() if files else None
+        elif isinstance(value, Gio.File):
+            path = value.get_path()
+        elif isinstance(value, str):
+            for line in value.splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    path = Gio.File.new_for_uri(line).get_path() if "://" in line else line
+                    break
+        if not path:
+            self.toast("Only local image files can be dropped", "error")
+            return False
+        self.run_image_tool(path)
+        return True
+
+    def choose_image(self) -> None:
+        if not hasattr(Gtk, "FileDialog"):
+            self.toast("File picker needs GTK 4.10 or newer", "error")
+            return
+        dlg = Gtk.FileDialog(title="Choose an image", modal=True)
+        filt = Gtk.FileFilter()
+        filt.set_name("Images")
+        filt.add_mime_type("image/*")
+        store = Gio.ListStore.new(Gtk.FileFilter)
+        store.append(filt)
+        dlg.set_filters(store)
+        dlg.set_default_filter(filt)
+        pictures = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES)
+        if pictures and os.path.isdir(pictures):
+            dlg.set_initial_folder(Gio.File.new_for_path(pictures))
+        # An exclusive-keyboard overlay would sit on top of the portal dialog:
+        # step aside while it is open and come back to the studio afterwards.
+        self._dialog_open = True
+        self.app.conceal()
+        dlg.open(None, None, self._on_file_chosen)
+
+    def _on_file_chosen(self, dlg, res) -> None:
+        path = None
+        try:
+            f = dlg.open_finish(res)
+            path = f.get_path() if f else None
+        except GLib.Error:
+            path = None
+        self._dialog_open = False
+        self.app.show_hud(panel="studio", reset=False)
+        if path:
+            self.run_image_tool(path)
+
+    def run_image_tool(self, path: str) -> None:
+        if not os.path.isfile(path):
+            self.toast("File not found", "error")
+            return
+        mode = self.tool_mode
+        self.tool_sub.set_text(short_path(path))
+        self.before_pic.set_paintable(None)
+        self.after_pic.set_paintable(None)
+        self.images.load(path, 420, lambda tex, dims: self.before_pic.set_paintable(tex))
+        self.after_caption.set_text("AFTER")
+        self.after_spinner.start()
+        self.tool_foot.set_visible(True)
+        self.tool_result.set_text("Running on the ANE…")
+        self.tool_result.remove_css_class("error")
+        self.tool_open.set_visible(False)
+        self.tool_reveal.set_visible(False)
+
+        def done(resp, err):
+            self.after_spinner.stop()
+            ok, text, out, ms = self._action_outcome(resp, err)
+            self.tool_result.set_text(text)
+            if ok:
+                self.tool_result.remove_css_class("error")
+            else:
+                self.tool_result.add_css_class("error")
+            if ok and out:
+                self._tool_out = out
+                self.tool_open.set_visible(True)
+                self.tool_reveal.set_visible(True)
+                kind = "2× ANE" if mode == "upscale" else "BLUR BG"
+                self.after_caption.set_text(f"AFTER · {kind} · {ms:.0f} MS")
+                self.images.load(out, 420, lambda tex, dims: self.after_pic.set_paintable(tex))
+            self.toast(text, "ok" if ok else "error")
+
+        self.app.ipc({"op": "action", "action": mode, "path": path}, done, timeout=180)
+
+    def _open_path(self, path: str) -> None:
+        if path:
+            self.app.open_result(Result(path=path, title=Path(path).name, category="images"), False)
+
+    def _reveal_path(self, path: str) -> None:
+        if path:
+            self.app.open_result(Result(path=path, title=Path(path).name, category="images"), True)
+
+    # ---- status ------------------------------------------------------------
+
+    def refresh_status(self, soon=False) -> None:
+        if self._status_id:
+            GLib.source_remove(self._status_id)
+            self._status_id = 0
+        if soon:
+            self._status_id = GLib.timeout_add(350, self._status_tick)
+        else:
+            self._status_tick()
+
+    def stop_status(self) -> None:
+        if self._status_id:
+            GLib.source_remove(self._status_id)
+            self._status_id = 0
+
+    def _status_tick(self) -> bool:
+        self._status_id = 0
+        self.app.ipc({"op": "status"}, self._on_status, timeout=1.5)
+        return GLib.SOURCE_REMOVE
+
+    def _on_status(self, resp, err) -> None:
+        if err is None and resp.get("ok"):
+            self.daemon_up = True
+            self.status = resp
+            self._apply_status(resp)
+        else:
+            self.daemon_up = False
+            self._apply_offline(err or resp.get("message") or "not ready")
+        if self.get_visible() and not self._status_id:
+            busy = self._whisper_recording() or bool(self.status.get("index", {}).get("indexing"))
+            delay = 2000 if self.daemon_up else 1500
+            self._status_id = GLib.timeout_add(700 if busy else delay, self._status_tick)
+
+    def _whisper_recording(self) -> bool:
+        return bool(((self.status.get("services") or {}).get("whisper") or {}).get("recording"))
+
+    def _apply_whisper(self, recording: bool) -> None:
+        self.status.setdefault("services", {}).setdefault("whisper", {})["recording"] = recording
+        for w in (self.mic_btn, self.dictate_pill):
+            if recording:
+                w.add_css_class("recording")
+            else:
+                w.remove_css_class("recording")
+        busy_child = getattr(self.whisper_btn, "_ane_child", None)
+        if busy_child is None:
+            self.whisper_btn.set_child(self._icon_text(("media-playback-stop-symbolic",) if recording
+                                                       else ("media-record-symbolic", "media-playback-start-symbolic"),
+                                                       "Stop" if recording else "Start"))
+        set_dot(self.whisper_dot, "busy" if recording else ("ok" if self.daemon_up else "off"))
+
+    @staticmethod
+    def _icon_text(icon, text) -> Gtk.Widget:
+        box = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
+        box.append(Gtk.Image(icon_name=pick_icon(icon)))
+        box.append(Gtk.Label(label=text))
+        return box
+
+    def _apply_status(self, st: dict) -> None:
+        clip = st.get("clipstral") or {}
+        idx = st.get("index") or {}
+        svc = st.get("services") or {}
+        ready = bool(clip.get("ready"))
+        indexing = bool(idx.get("indexing"))
+        total = idx.get("total")
+        progress = idx.get("progress")
+        progress = float(progress) if isinstance(progress, (int, float)) else 0.0
+
+        # quick strip
+        state = "busy" if indexing else ("ok" if ready else "warn")
+        set_dot(self.strip_dot, state)
+        if indexing:
+            self.strip_label.set_text(f"Indexing… {progress * 100:.0f}% · {total or 0} items")
+        elif ready:
+            self.strip_label.set_text(f"Clipstral · {total if total is not None else '?'} indexed")
+        else:
+            self.strip_label.set_text("Clipstral warming up…")
+        self.strip_progress.set_visible(indexing)
+        self.strip_progress.set_fraction(max(0.0, min(1.0, progress)))
+
+        # studio
+        backend = clip.get("backend") or "H16 ANE"
+        model = clip.get("model") or ""
+        self.studio_backend.set_text(f"{backend}" + (f" · {model}" if model else ""))
+        self.clip_sub.set_text(model or backend)
+        set_dot(self.clip_dot, state)
+        self.clip_state.set_text("Indexing" if indexing else ("Ready" if ready else "Warming up"))
+        for key, lab in self.count_labels.items():
+            v = idx.get(key)
+            lab.set_text(f"{v:,}" if isinstance(v, int) else "—")
+        self.clip_progress_box.set_visible(indexing)
+        self.clip_progress.set_fraction(max(0.0, min(1.0, progress)))
+        self.clip_current.set_text(short_path(str(idx.get("current_file") or "")))
+        self.reindex_btn.set_sensitive(not indexing and getattr(self.reindex_btn, "_ane_child", None) is None)
+
+        voice = svc.get("voice_isolate") or {}
+        self._set_voice_ui(bool(voice.get("active")))
+        self.voice_sub.set_text(voice.get("device") or "ANE Voice Isolated Mic")
+        self.voice_state.set_text("ane-voice-isolate.service · " + ("active" if voice.get("active") else "inactive"))
+
+        whisper = svc.get("whisper") or {}
+        self.whisper_sub.set_text("Listening…" if whisper.get("recording") else
+                                  ("Ready" if whisper.get("ready") else "Model loading"))
+        if whisper.get("hotkey"):
+            self.whisper_hotkey.set_text(str(whisper["hotkey"]))
+        self._apply_whisper(bool(whisper.get("recording")))
+
+        cam = svc.get("camera_denoise") or {}
+        set_dot(self.cam_dot, "ok" if cam.get("active") else "off")
+        self.cam_sub.set_text("Active" if cam.get("active") else "Idle")
+        if cam.get("models"):
+            self.cam_models.set_text(str(cam["models"]))
+
+        for w in (self.voice_pill, self.dictate_pill, self.voice_switch, self.whisper_btn):
+            w.set_sensitive(True)
+
+    def _apply_offline(self, why) -> None:
+        present = self.app.socket_exists()
+        set_dot(self.strip_dot, "warn" if present else "off")
+        self.strip_label.set_text("ANE daemon starting…" if present
+                                  else "ANE daemon offline · local apps only")
+        self.strip_progress.set_visible(False)
+        if present:
+            self.studio_backend.set_text(f"daemon not ready ({why})")
+        else:
+            self.studio_backend.set_text(f"daemon offline · waiting for {short_path(self.app.client.path)}")
+        self._apply_whisper(False)
+        for d in (self.clip_dot, self.whisper_dot, self.cam_dot):
+            set_dot(d, "off")
+        self.clip_state.set_text("Offline")
+        self.cam_sub.set_text("Offline")
+        self.whisper_sub.set_text("Offline")
+        for w in (self.voice_pill, self.dictate_pill, self.voice_switch, self.whisper_btn):
+            w.set_sensitive(False)
+
+    # ---- toast ------------------------------------------------------------
+
+    def toast(self, text: str, kind="info", ms=2600) -> None:
+        for k in ("ok", "error", "info"):
+            self.toast_box.remove_css_class(k)
+        self.toast_box.add_css_class(kind)
+        icon = {"ok": ("emblem-ok-symbolic", "object-select-symbolic"),
+                "error": ("dialog-warning-symbolic", "dialog-error-symbolic")}.get(
+                    kind, ("dialog-information-symbolic",))
+        self.toast_icon.set_from_icon_name(pick_icon(icon))
+        self.toast_label.set_text(text)
+        self.toast_rev.set_reveal_child(True)
+        self._kick_resize()
+        if self._toast_id:
+            GLib.source_remove(self._toast_id)
+        self._toast_id = GLib.timeout_add(ms, self._hide_toast)
+
+    def _hide_toast(self) -> bool:
+        self._toast_id = 0
+        self.toast_rev.set_reveal_child(False)
+        self._kick_resize()
+        return GLib.SOURCE_REMOVE
+
+    # ---- keyboard ---------------------------------------------------------
+
+    def _install_keys(self) -> None:
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self._on_key)
+        self.add_controller(keys)
+
+    def _on_key(self, _ctrl, keyval, _keycode, state) -> bool:
+        mods = state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK |
+                        Gdk.ModifierType.SHIFT_MASK | Gdk.ModifierType.SUPER_MASK)
+        ctrl = bool(mods & Gdk.ModifierType.CONTROL_MASK)
+        alt = bool(mods & Gdk.ModifierType.ALT_MASK)
+        shift = bool(mods & Gdk.ModifierType.SHIFT_MASK)
+        k = Gdk.keyval_to_lower(keyval)
+
+        if keyval == Gdk.KEY_Escape:
+            self.escape()
+            return True
+        # Keys that would otherwise open GtkText popovers (emoji chooser, context menu).
+        if (ctrl and k in (Gdk.KEY_period, Gdk.KEY_semicolon)) or keyval == Gdk.KEY_Menu or \
+                (shift and keyval == Gdk.KEY_F10):
+            return True
+        if ctrl and k == Gdk.KEY_comma:
+            self.set_panel("spotlight" if self.panel == "studio" else "studio")
+            return True
+        if self.panel == "studio":
+            return False
+
+        if keyval in (Gdk.KEY_Down, Gdk.KEY_KP_Down) or (ctrl and k == Gdk.KEY_n):
+            self.move_selection(1)
+            return True
+        if keyval in (Gdk.KEY_Up, Gdk.KEY_KP_Up) or (ctrl and k == Gdk.KEY_p):
+            self.move_selection(-1)
+            return True
+        if keyval in (Gdk.KEY_Page_Down, Gdk.KEY_KP_Page_Down):
+            self.move_selection(6)
+            return True
+        if keyval in (Gdk.KEY_Page_Up, Gdk.KEY_KP_Page_Up):
+            self.move_selection(-6)
+            return True
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter):
+            if self.browse:
+                self.activate_result(self._current(), reveal=ctrl)
+            return True
+        if keyval == Gdk.KEY_ISO_Left_Tab or (keyval == Gdk.KEY_Tab and shift):
+            self.cycle_category(-1)
+            return True
+        if keyval == Gdk.KEY_Tab:
+            self.cycle_category(1)
+            return True
+        if ctrl and k == Gdk.KEY_c and not self.entry.get_selection_bounds():
+            self.copy_path()
+            return True
+        if alt and Gdk.KEY_1 <= keyval <= Gdk.KEY_6:
+            self.set_category(CATEGORY_KEYS[keyval - Gdk.KEY_1])
+            return True
+        if not self.entry.has_focus() and not ctrl and not alt and Gdk.keyval_to_unicode(keyval):
+            self.entry.grab_focus()  # stray focus: let typing land in the search field
+        return False
+
+    def escape(self) -> None:
+        if self.panel == "studio":
+            self.set_panel("spotlight")
+        elif self.query:
+            self.clear_query()
+        elif self.browse:
+            self.category = "all"
+            self._syncing = True
+            self.filter_btns["all"].set_active(True)
+            self._syncing = False
+            self.browse = False
+            self._sync_layout()
+        else:
+            self.app.dismiss()
+
+    # ---- show / hide ------------------------------------------------------
+
+    def reset(self) -> None:
+        self._search_gen += 1
+        if self._debounce_id:
+            GLib.source_remove(self._debounce_id)
+            self._debounce_id = 0
+        self._syncing = True
+        self.filter_btns["all"].set_active(True)
+        self._syncing = False
+        self.category = "all"
+        self.browse = False
+        self.panel = "spotlight"
+        self._resetting = True
+        self.entry.set_text("")
+        self._resetting = False
+        self.results = []
+        self.listbox.remove_all()
+        self.badge.set_visible(False)
+        self.banner.set_visible(False)
+        self.preview_stack.set_visible_child_name("none")
+        self.toast_rev.set_reveal_child(False)
+        self._sync_layout(animate=False)
+
+    def play_appear(self) -> None:
+        self.glass.remove_css_class("appear")
+        self.glass.add_css_class("appear")
+        GLib.timeout_add(260, lambda: (self.glass.remove_css_class("appear"), GLib.SOURCE_REMOVE)[1])
+
+    def _on_close_request(self, _win) -> bool:
+        if self._dialog_open:
+            return True
+        self.app.dismiss()
+        return True
+
+
+# ---------------------------------------------------------------------------
+# Application: single instance, command line, pidfile, signals
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="ane-spotlight-ui", description=__doc__.split("\n\n")[0])
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--toggle", action="store_true", help="show or hide the HUD (starts it if needed)")
+    g.add_argument("--show", action="store_true", help="show the HUD")
+    g.add_argument("--hide", action="store_true", help="hide the HUD")
+    g.add_argument("--quit", action="store_true", help="quit the running instance")
+    p.add_argument("--daemon", action="store_true",
+                   help="stay resident (start hidden; Esc hides instead of quitting)")
+    p.add_argument("--panel", choices=("spotlight", "studio"), help="panel to open")
+    p.add_argument("--category", choices=CATEGORY_KEYS, help="open browsing this category")
+    p.add_argument("--query", help="pre-fill the search field")
+    p.add_argument("--compact", action="store_true", help="hide the ANE quick strip under the empty search")
+    p.add_argument("--no-layer-shell", action="store_true", help="use a plain floating window")
+    p.add_argument("--socket", help="daemon socket (default $XDG_RUNTIME_DIR/ane-spotlight.sock)")
+    return p
+
+
+_AppBase = Adw.Application if Adw is not None else Gtk.Application
+
+
+class AneSpotlightApp(_AppBase):
+    def __init__(self, args: argparse.Namespace) -> None:
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.args = args
+        self.daemon_mode = False
+        self.window: SpotlightWindow | None = None
+        self.client: AneClient | None = None
+        self.images: ImageLoader | None = None
+        self.local_apps = LocalApps()
+        self.theme = Theme()
+        self.css = Gtk.CssProvider()
+        self._css_errors = 0
+        self._pool = None
+        self._busy = 0
+        self._quit_when_idle = False
+        self._held = False
+
+    # ---- lifecycle ------------------------------------------------------
+
+    def do_startup(self) -> None:
+        _AppBase.do_startup(self)
+        if Gdk.Display.get_default() is None:
+            log("cannot open a display (is WAYLAND_DISPLAY set?)")
+            self._no_display = True
+            return
+        self.client = AneClient(Path(self.args.socket) if self.args.socket else default_socket())
+        self.images = ImageLoader()
+        self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ane-ipc")
+        self.css.connect("parsing-error", self._on_css_error)
+        self.load_theme(force=True)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(display, self.css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        for name, cb in (("toggle", lambda *_: self.toggle()),
+                         ("show", lambda *_: self.show_hud()),
+                         ("hide", lambda *_: self.dismiss()),
+                         ("studio", lambda *_: self.toggle(panel="studio")),
+                         ("quit", lambda *_: self.quit())):
+            act = Gio.SimpleAction.new(name, None)
+            act.connect("activate", cb)
+            self.add_action(act)
+
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, self._on_signal, "toggle")
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR2, self._on_signal, "studio")
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_signal, "quit")
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_signal, "quit")
+        self._write_pidfile()
+
+        self.window = SpotlightWindow(self)
+        # Warm the caches so the first toggle is instant.
+        GLib.idle_add(lambda: (self.local_apps._load(), GLib.SOURCE_REMOVE)[1])
+
+    def do_shutdown(self) -> None:
+        if not getattr(self, "_no_display", False):
+            self._remove_pidfile()
+        if self._pool:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+        if self.images:
+            self.images.shutdown()
+        _AppBase.do_shutdown(self)
+
+    def do_activate(self) -> None:
+        self.show_hud()
+
+    def do_command_line(self, cmdline: Gio.ApplicationCommandLine) -> int:
+        if getattr(self, "_no_display", False):
+            self.quit()
+            return 1
+        argv = cmdline.get_arguments()[1:]
+        try:
+            args, _unknown = build_parser().parse_known_args(argv)
+        except SystemExit:
+            return 2
+        first = self.window is not None and not getattr(self, "_started", False)
+        self._started = True
+        if args.daemon and not self.daemon_mode:
+            self.daemon_mode = True
+            if not self._held:
+                self.hold()
+                self._held = True
+        if first:
+            self.args.compact = args.compact or self.args.compact
+
+        if args.quit:
+            self.quit()
+        elif args.hide:
+            self.dismiss()
+        elif args.toggle:
+            self.toggle(panel=args.panel, category=args.category, query=args.query)
+        elif args.show or args.panel or args.category or args.query is not None or not args.daemon:
+            self.show_hud(panel=args.panel, category=args.category, query=args.query)
+        return 0
+
+    def _on_signal(self, what: str) -> bool:
+        if what == "toggle":
+            self.toggle()
+        elif what == "studio":
+            self.toggle(panel="studio")
+        else:
+            self.quit()
+        return GLib.SOURCE_CONTINUE
+
+    # ---- pidfile ----------------------------------------------------------
+
+    def _write_pidfile(self) -> None:
+        path = pidfile_path()
+        try:
+            tmp = path.with_suffix(".pid.tmp")
+            tmp.write_text(f"{os.getpid()}\n")
+            os.replace(tmp, path)
+        except OSError as exc:
+            log("cannot write pidfile:", exc)
+
+    def _remove_pidfile(self) -> None:
+        path = pidfile_path()
+        try:
+            if path.read_text().strip() == str(os.getpid()):
+                path.unlink()
+        except OSError:
+            pass
+
+    # ---- theme ------------------------------------------------------------
+
+    def _on_css_error(self, _provider, section, error) -> None:
+        self._css_errors += 1
+        if self._css_errors <= 8:
+            loc = section.to_string() if section is not None else "?"
+            log(f"CSS {loc}: {error.message}")
+
+    def load_theme(self, force=False) -> None:
+        if not force and not self.theme.changed():
+            return
+        text = self.theme.build()
+        if hasattr(self.css, "load_from_string"):
+            self.css.load_from_string(text)
+        else:
+            self.css.load_from_data(text, -1)
+        if Adw is not None:
+            scheme = Adw.ColorScheme.FORCE_LIGHT if self.theme.mode == "light" else Adw.ColorScheme.FORCE_DARK
+            Adw.StyleManager.get_default().set_color_scheme(scheme)
+        else:
+            settings = Gtk.Settings.get_default()
+            if settings is not None:
+                settings.set_property("gtk-application-prefer-dark-theme", self.theme.mode != "light")
+
+    # ---- IPC --------------------------------------------------------------
+
+    def socket_exists(self) -> bool:
+        return self.client is not None and os.path.exists(self.client.path)
+
+    def ipc(self, payload: dict, callback, timeout=2.0) -> None:
+        """Run one daemon request off the main loop; callback(resp, err) on the main loop."""
+        self._busy += 1
+
+        def work():
+            resp, err = None, None
+            try:
+                resp = self.client.call(payload, timeout=timeout)
+            except DaemonError as exc:
+                err = exc
+            except Exception as exc:  # noqa: BLE001
+                err = DaemonError(repr(exc))
+            GLib.idle_add(self._ipc_done, callback, resp or {}, err)
+
+        try:
+            self._pool.submit(work)
+        except RuntimeError:  # pool shut down while quitting
+            self._busy -= 1
+
+    def _ipc_done(self, callback, resp, err) -> bool:
+        self._busy = max(0, self._busy - 1)
+        _call_once(callback, resp, err)
+        self._maybe_quit()
+        return GLib.SOURCE_REMOVE
+
+    def _maybe_quit(self) -> None:
+        if self._quit_when_idle and self._busy == 0:
+            self.quit()
+
+    # ---- opening things -----------------------------------------------------
+
+    def open_result(self, r: Result, reveal: bool) -> None:
+        action = "reveal" if reveal else "open"
+        if self.window is not None and self.window.daemon_up:
+            def done(resp, err):
+                # Fall back locally only when the daemon did not take the request,
+                # never after a timeout (it may already have launched it).
+                if isinstance(err, DaemonUnavailable) or (err is None and not resp.get("ok")):
+                    self._local_open(r, reveal)
+            self.ipc({"op": "action", "action": action, "path": r.path, "exec": r.exec}, done, timeout=4)
+        else:
+            self._local_open(r, reveal)
+
+    def _launch_context(self):
+        display = Gdk.Display.get_default()
+        return display.get_app_launch_context() if display is not None else None
+
+    def _local_open(self, r: Result, reveal: bool) -> None:
+        ctx = self._launch_context()
+        try:
+            if reveal:
+                self._reveal(r.path)
+                return
+            if r.category == "apps":
+                info = None
+                if r.id.endswith(".desktop"):
+                    info = Gio.DesktopAppInfo.new(r.id)
+                if info is None and r.path.endswith(".desktop") and os.path.isfile(r.path):
+                    info = Gio.DesktopAppInfo.new_from_filename(r.path)
+                if info is None and r.exec:
+                    cmd = _FIELD_CODE_RE.sub("", r.exec).strip()
+                    info = Gio.AppInfo.create_from_commandline(cmd, r.title, Gio.AppInfoCreateFlags.NONE)
+                if info is not None:
+                    info.launch([], ctx)
+                    return
+            if r.path:
+                Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(r.path).get_uri(), ctx)
+        except GLib.Error as exc:
+            log("open failed:", exc.message)
+
+    def _reveal(self, path: str) -> None:
+        if not path:
+            return
+        uri = Gio.File.new_for_path(path).get_uri()
+        self._busy += 1
+
+        def done(conn, res):
+            self._busy = max(0, self._busy - 1)
+            try:
+                conn.call_finish(res)
+            except GLib.Error:
+                parent = Gio.File.new_for_path(path).get_parent()
+                if parent is not None:
+                    try:
+                        Gio.AppInfo.launch_default_for_uri(parent.get_uri(), self._launch_context())
+                    except GLib.Error as exc:
+                        log("reveal failed:", exc.message)
+            self._maybe_quit()
+
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            bus.call("org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
+                     "org.freedesktop.FileManager1", "ShowItems",
+                     GLib.Variant("(ass)", ([uri], "")), None, Gio.DBusCallFlags.NONE, 2500, None, done)
+        except GLib.Error:
+            self._busy = max(0, self._busy - 1)
+            parent = Gio.File.new_for_path(path).get_parent()
+            if parent is not None:
+                Gio.AppInfo.launch_default_for_uri(parent.get_uri(), self._launch_context())
+
+    # ---- visibility -------------------------------------------------------
+
+    def show_hud(self, panel=None, category=None, query=None, reset=True) -> None:
+        win = self.window
+        if win is None:
+            return
+        self._quit_when_idle = False
+        was_visible = win.get_visible()
+        self.load_theme()
+        if reset and not was_visible:
+            win.reset()
+        if panel:
+            win.panel = panel
+            win._sync_layout(animate=was_visible)
+        if query is not None:
+            win.entry.set_text(query)
+            win.entry.set_position(-1)
+        if category:
+            win.set_category(category)
+        win.present()
+        win.entry.grab_focus()
+        if not was_visible:
+            win.play_appear()
+            win.refresh_status()
+
+    def conceal(self) -> None:
+        """Hide without resetting state or quitting (used around the file dialog)."""
+        if self.window is not None:
+            self.window.stop_status()
+            self.window.set_visible(False)
+
+    def dismiss(self) -> None:
+        win = self.window
+        if win is None:
+            return
+        win.stop_status()
+        win.set_visible(False)
+        if self.daemon_mode:
+            win.reset()
+        else:
+            self._quit_when_idle = True
+            self._maybe_quit()
+
+    def toggle(self, panel=None, category=None, query=None) -> None:
+        win = self.window
+        if win is None:
+            return
+        if win.get_visible():
+            if panel and panel != win.panel:
+                win.set_panel(panel)
+            else:
+                self.dismiss()
+        else:
+            self.show_hud(panel=panel, category=category, query=query)
+
+
+def main(argv: list[str]) -> int:
+    # Parse locally first so --help and bad flags never reach a running instance.
+    args = build_parser().parse_args(argv[1:])
+    args.no_layer_shell = args.no_layer_shell or LayerShell is None
+    app = AneSpotlightApp(args)
+    return app.run(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

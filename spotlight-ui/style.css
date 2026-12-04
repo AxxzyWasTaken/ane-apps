@@ -1,0 +1,711 @@
+/*
+ * ANE Spotlight: default "frosted obsidian" glass theme.
+ *
+ * The launcher appends, in this order, Omarchy colors (colors.toml /
+ * spotifast.json), the rendered Omarchy template (ane-spotlight.css) and
+ * ~/.config/ane-spotlight/theme.css after this file, so any of them can
+ * redefine the @ane_* colors below or override single rules.
+ */
+
+@define-color ane_bg #16171c;
+@define-color ane_fg #e8eaf0;
+@define-color ane_muted #8b90a0;
+@define-color ane_accent #60a5fa;
+@define-color ane_green #4ade80;
+@define-color ane_yellow #facc15;
+@define-color ane_red #f87171;
+@define-color ane_hairline rgba(255, 255, 255, 0.11);
+@define-color ane_highlight rgba(255, 255, 255, 0.07);
+@define-color ane_surface rgba(255, 255, 255, 0.045);
+@define-color ane_surface_hover rgba(255, 255, 255, 0.08);
+@define-color ane_shadow rgba(0, 0, 0, 0.45);
+@define-color ane_well rgba(0, 0, 0, 0.27);       /* recessed panels: previews, snippets */
+
+/* ------------------------------------------------------------------ */
+/* Window and glass                                                    */
+/* ------------------------------------------------------------------ */
+
+window.ane-window,
+window.ane-window.background {
+  background: none;
+  background-color: transparent;
+  box-shadow: none;
+  border: none;
+  border-radius: 0;
+}
+
+.ane-glass {
+  background-color: alpha(@ane_bg, 0.88);
+  border: 1px solid @ane_hairline;
+  border-radius: 18px;
+  box-shadow:
+    inset 0 1px 0 0 @ane_highlight,
+    0 10px 24px -8px @ane_shadow,
+    0 2px 6px 0 alpha(@ane_shadow, 0.5);
+  color: @ane_fg;
+  font-size: 13px;
+}
+
+@keyframes ane-appear {
+  from { opacity: 0; transform: translateY(-6px) scale(0.985); }
+  to   { opacity: 1; transform: none; }
+}
+
+.ane-glass.appear {
+  animation: ane-appear 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+label { color: inherit; }
+
+.dim { color: @ane_muted; }
+
+.mono {
+  font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", "Cascadia Code", monospace;
+}
+
+/* ------------------------------------------------------------------ */
+/* Search row                                                          */
+/* ------------------------------------------------------------------ */
+
+.ane-search-row {
+  padding: 0 14px 0 20px;
+}
+
+.ane-search-icon {
+  color: @ane_muted;
+  -gtk-icon-size: 21px;
+}
+
+text.ane-search-entry {
+  background: none;
+  border: none;
+  box-shadow: none;
+  outline: none;
+  color: @ane_fg;
+  caret-color: @ane_accent;
+  font-size: 18px;
+  font-weight: 400;
+  letter-spacing: 0.1px;
+  padding: 0;
+}
+
+text.ane-search-entry placeholder {
+  color: alpha(@ane_muted, 0.85);
+}
+
+text.ane-search-entry selection {
+  background-color: alpha(@ane_accent, 0.35);
+  color: @ane_fg;
+}
+
+.ane-badge {
+  font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", monospace;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  color: @ane_accent;
+  background-color: alpha(@ane_accent, 0.12);
+  border: 1px solid alpha(@ane_accent, 0.28);
+  border-radius: 7px;
+  padding: 2px 7px;
+}
+
+.ane-badge.local {
+  color: @ane_yellow;
+  background-color: alpha(@ane_yellow, 0.10);
+  border-color: alpha(@ane_yellow, 0.26);
+}
+
+.ane-badge.busy { opacity: 0.6; }
+
+/* ------------------------------------------------------------------ */
+/* Buttons                                                             */
+/* ------------------------------------------------------------------ */
+
+button.ane-icon-btn {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 9px;
+  background: none;
+  border: none;
+  box-shadow: none;
+  color: @ane_muted;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+button.ane-icon-btn:hover {
+  background-color: @ane_surface_hover;
+  color: @ane_fg;
+}
+
+button.ane-icon-btn:active,
+button.ane-icon-btn:checked {
+  background-color: alpha(@ane_accent, 0.16);
+  color: @ane_accent;
+}
+
+@keyframes ane-pulse {
+  0%   { opacity: 1; }
+  50%  { opacity: 0.45; }
+  100% { opacity: 1; }
+}
+
+button.ane-icon-btn.recording {
+  color: @ane_red;
+  background-color: alpha(@ane_red, 0.14);
+  animation: ane-pulse 1.2s ease-in-out infinite;
+}
+
+button.ane-btn {
+  min-height: 28px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid @ane_hairline;
+  background-color: @ane_surface;
+  background-image: none;
+  box-shadow: inset 0 1px 0 0 @ane_highlight;
+  color: @ane_fg;
+  font-size: 12px;
+  font-weight: 500;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+button.ane-btn:hover {
+  background-color: @ane_surface_hover;
+  border-color: alpha(@ane_fg, 0.18);
+}
+
+button.ane-btn:active { background-color: alpha(@ane_fg, 0.12); }
+
+button.ane-btn:disabled { opacity: 0.45; }
+
+button.ane-btn.accent {
+  background-color: alpha(@ane_accent, 0.88);
+  border-color: alpha(@ane_accent, 0.9);
+  color: #0b1220;
+  font-weight: 600;
+}
+
+button.ane-btn.accent:hover { background-color: @ane_accent; }
+
+button.ane-btn.ane {
+  color: @ane_accent;
+  background-color: alpha(@ane_accent, 0.11);
+  border-color: alpha(@ane_accent, 0.30);
+}
+
+button.ane-btn.ane:hover { background-color: alpha(@ane_accent, 0.19); }
+
+button.ane-btn image { -gtk-icon-size: 14px; }
+
+button.ane-btn spinner { min-width: 12px; min-height: 12px; }
+
+/* ------------------------------------------------------------------ */
+/* Quick strip (empty query footer)                                    */
+/* ------------------------------------------------------------------ */
+
+.ane-strip {
+  padding: 0 12px 10px 18px;
+  min-height: 32px;
+}
+
+.ane-strip-label {
+  font-size: 11.5px;
+  color: @ane_muted;
+}
+
+.ane-dot {
+  min-width: 7px;
+  min-height: 7px;
+  border-radius: 99px;
+  background-color: @ane_muted;
+}
+
+.ane-dot.ok   { background-color: @ane_green; box-shadow: 0 0 6px 0 alpha(@ane_green, 0.55); }
+.ane-dot.busy { background-color: @ane_accent; box-shadow: 0 0 6px 0 alpha(@ane_accent, 0.55); animation: ane-pulse 1.4s ease-in-out infinite; }
+.ane-dot.warn { background-color: @ane_yellow; animation: ane-pulse 1.4s ease-in-out infinite; }
+.ane-dot.off  { background-color: alpha(@ane_muted, 0.6); }
+.ane-dot.err  { background-color: @ane_red; }
+
+button.ane-chip,
+button.ane-pill {
+  min-height: 24px;
+  padding: 0 9px;
+  border-radius: 99px;
+  border: 1px solid @ane_hairline;
+  background-color: @ane_surface;
+  background-image: none;
+  box-shadow: none;
+  color: alpha(@ane_fg, 0.82);
+  font-size: 11.5px;
+  font-weight: 500;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+button.ane-chip:hover,
+button.ane-pill:hover {
+  background-color: @ane_surface_hover;
+  color: @ane_fg;
+}
+
+button.ane-chip image,
+button.ane-pill image { -gtk-icon-size: 13px; }
+
+button.ane-pill:checked {
+  color: @ane_green;
+  background-color: alpha(@ane_green, 0.12);
+  border-color: alpha(@ane_green, 0.32);
+}
+
+button.ane-pill.recording {
+  color: @ane_red;
+  background-color: alpha(@ane_red, 0.12);
+  border-color: alpha(@ane_red, 0.32);
+}
+
+progressbar.ane-progress > trough {
+  min-height: 3px;
+  min-width: 48px;
+  border-radius: 99px;
+  background-color: alpha(@ane_fg, 0.10);
+  border: none;
+}
+
+progressbar.ane-progress > trough > progress {
+  min-height: 3px;
+  border-radius: 99px;
+  background-color: @ane_accent;
+  border: none;
+}
+
+/* ------------------------------------------------------------------ */
+/* Category filter pills                                               */
+/* ------------------------------------------------------------------ */
+
+.ane-filter-row {
+  padding: 2px 14px 10px 14px;
+}
+
+button.ane-filter {
+  min-height: 26px;
+  padding: 0 11px;
+  border-radius: 99px;
+  border: 1px solid transparent;
+  background: none;
+  box-shadow: none;
+  color: @ane_muted;
+  font-size: 12px;
+  font-weight: 500;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+button.ane-filter:hover {
+  color: @ane_fg;
+  background-color: @ane_surface;
+}
+
+button.ane-filter:checked {
+  color: @ane_fg;
+  background-color: alpha(@ane_accent, 0.16);
+  border-color: alpha(@ane_accent, 0.34);
+}
+
+button.ane-filter image { -gtk-icon-size: 13px; }
+
+.ane-count-label {
+  font-size: 11px;
+  color: @ane_muted;
+}
+
+separator.ane-sep {
+  background-color: @ane_hairline;
+  min-width: 1px;
+  min-height: 1px;
+  margin: 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Results list                                                        */
+/* ------------------------------------------------------------------ */
+
+list.ane-results {
+  background: none;
+  padding: 6px;
+}
+
+list.ane-results > row.ane-row {
+  border-radius: 10px;
+  padding: 6px 8px;
+  margin-bottom: 1px;
+  background: none;
+  outline: none;
+  transition: background-color 90ms ease;
+}
+
+list.ane-results > row.ane-row:hover {
+  background-color: @ane_surface;
+}
+
+list.ane-results > row.ane-row:selected {
+  background-color: alpha(@ane_accent, 0.20);
+  box-shadow: inset 0 0 0 1px alpha(@ane_accent, 0.22);
+}
+
+.ane-section-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.6px;
+  color: @ane_muted;
+  padding: 8px 10px 4px 10px;
+}
+
+.ane-thumb {
+  min-width: 36px;
+  min-height: 36px;
+  border-radius: 8px;
+  background-color: @ane_surface;
+  border: 1px solid alpha(@ane_fg, 0.06);
+}
+
+.ane-thumb image { color: alpha(@ane_fg, 0.75); }
+
+.ane-thumb.has-thumb { border-color: transparent; }
+
+.ane-thumb.app {
+  background: none;
+  border-color: transparent;
+}
+
+.ane-row-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: @ane_fg;
+}
+
+.ane-row-sub {
+  font-size: 11px;
+  color: @ane_muted;
+}
+
+.ane-match {
+  font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", monospace;
+  font-size: 10px;
+  font-weight: 600;
+  color: alpha(@ane_fg, 0.7);
+  background-color: alpha(@ane_fg, 0.07);
+  border-radius: 6px;
+  padding: 1px 5px;
+}
+
+row.ane-row:selected .ane-match {
+  color: @ane_accent;
+  background-color: alpha(@ane_accent, 0.14);
+}
+
+.ane-banner {
+  margin: 6px 8px 2px 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  font-size: 11.5px;
+  color: @ane_yellow;
+  background-color: alpha(@ane_yellow, 0.08);
+  border: 1px solid alpha(@ane_yellow, 0.2);
+}
+
+/* ------------------------------------------------------------------ */
+/* Preview pane                                                        */
+/* ------------------------------------------------------------------ */
+
+.ane-preview { padding: 16px; }
+
+.ane-media {
+  border-radius: 12px;
+  background-color: @ane_well;
+  border: 1px solid alpha(@ane_fg, 0.07);
+}
+
+.ane-media-badge {
+  font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", monospace;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  color: #ffffff;
+  background-color: alpha(#000000, 0.55);
+  border-radius: 6px;
+  padding: 2px 6px;
+  margin: 8px;
+}
+
+.ane-preview-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: @ane_fg;
+}
+
+.ane-preview-sub {
+  font-size: 11.5px;
+  color: @ane_muted;
+}
+
+.ane-meta-key {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  color: @ane_muted;
+}
+
+.ane-meta-val {
+  font-size: 12px;
+  color: alpha(@ane_fg, 0.92);
+}
+
+.ane-snippet {
+  border-radius: 10px;
+  background-color: @ane_well;
+  border: 1px solid alpha(@ane_fg, 0.07);
+}
+
+.ane-snippet label {
+  font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", monospace;
+  font-size: 11.5px;
+  color: alpha(@ane_fg, 0.88);
+  padding: 10px 12px;
+}
+
+.ane-app-icon { -gtk-icon-size: 96px; }
+
+.ane-app-title {
+  font-size: 19px;
+  font-weight: 600;
+}
+
+.ane-result-line {
+  font-size: 11.5px;
+  color: @ane_green;
+}
+
+.ane-result-line.error { color: @ane_red; }
+
+/* ------------------------------------------------------------------ */
+/* Empty / hint states                                                 */
+/* ------------------------------------------------------------------ */
+
+.ane-empty-icon {
+  color: alpha(@ane_muted, 0.6);
+  -gtk-icon-size: 40px;
+}
+
+.ane-empty-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: alpha(@ane_fg, 0.85);
+}
+
+.ane-empty-hint {
+  font-size: 11.5px;
+  color: @ane_muted;
+}
+
+.ane-kbd {
+  font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", monospace;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: alpha(@ane_fg, 0.85);
+  background-color: alpha(@ane_fg, 0.07);
+  border: 1px solid @ane_hairline;
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  padding: 1px 6px;
+  min-width: 14px;
+}
+
+/* ------------------------------------------------------------------ */
+/* ANE Studio                                                          */
+/* ------------------------------------------------------------------ */
+
+.ane-studio { padding: 4px 14px 14px 14px; }
+
+.ane-studio-title {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+}
+
+.ane-card {
+  padding: 10px 12px;
+  border-radius: 13px;
+  background-color: @ane_surface;
+  border: 1px solid alpha(@ane_fg, 0.07);
+  box-shadow: inset 0 1px 0 0 alpha(#ffffff, 0.035);
+}
+
+.ane-card-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: @ane_fg;
+}
+
+.ane-card-sub {
+  font-size: 11px;
+  color: @ane_muted;
+}
+
+.ane-card-icon {
+  color: @ane_accent;
+  -gtk-icon-size: 16px;
+}
+
+button.ane-tile {
+  padding: 6px 4px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background-color: alpha(@ane_fg, 0.035);
+  background-image: none;
+  box-shadow: none;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+button.ane-tile:hover {
+  background-color: @ane_surface_hover;
+  border-color: @ane_hairline;
+}
+
+.ane-tile-num {
+  font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", monospace;
+  font-size: 16px;
+  font-weight: 600;
+  color: @ane_fg;
+}
+
+.ane-tile-cap {
+  font-size: 10.5px;
+  color: @ane_muted;
+}
+
+switch {
+  min-width: 36px;
+  min-height: 20px;
+  border-radius: 99px;
+  background-color: alpha(@ane_fg, 0.14);
+  border: none;
+  box-shadow: none;
+}
+
+switch:checked { background-color: @ane_green; }
+
+switch > slider {
+  min-width: 16px;
+  min-height: 16px;
+  margin: 2px;
+  border-radius: 99px;
+  background-color: #ffffff;
+  border: none;
+  box-shadow: 0 1px 2px alpha(#000000, 0.35);
+}
+
+.ane-dropzone {
+  min-height: 96px;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1.5px dashed alpha(@ane_fg, 0.16);
+  background-color: alpha(@ane_well, 0.6);
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.ane-dropzone.hover {
+  border-color: @ane_accent;
+  background-color: alpha(@ane_accent, 0.10);
+}
+
+.ane-dropzone image {
+  color: alpha(@ane_muted, 0.9);
+  -gtk-icon-size: 26px;
+}
+
+.ane-ba-frame {
+  border-radius: 10px;
+  background-color: @ane_well;
+  border: 1px solid alpha(@ane_fg, 0.07);
+}
+
+.ane-ba-caption {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  color: @ane_muted;
+}
+
+button.ane-seg {
+  min-height: 24px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: none;
+  background: none;
+  box-shadow: none;
+  color: @ane_muted;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+button.ane-seg:checked {
+  color: @ane_fg;
+  background-color: alpha(@ane_fg, 0.10);
+}
+
+.ane-seg-box {
+  padding: 2px;
+  border-radius: 9px;
+  background-color: alpha(@ane_well, 0.75);
+  border: 1px solid alpha(@ane_fg, 0.06);
+}
+
+/* ------------------------------------------------------------------ */
+/* Toast bar                                                           */
+/* ------------------------------------------------------------------ */
+
+.ane-toast {
+  margin: 0 12px 10px 12px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  font-size: 12px;
+  color: @ane_fg;
+  background-color: alpha(@ane_fg, 0.07);
+  border: 1px solid @ane_hairline;
+}
+
+.ane-toast.ok    image { color: @ane_green; }
+.ane-toast.error image { color: @ane_red; }
+.ane-toast.info  image { color: @ane_accent; }
+
+/* ------------------------------------------------------------------ */
+/* Scrollbars                                                          */
+/* ------------------------------------------------------------------ */
+
+scrolledwindow { background: none; }
+
+scrolledwindow > scrollbar {
+  background: none;
+  border: none;
+}
+
+scrolledwindow > scrollbar slider {
+  min-width: 6px;
+  min-height: 24px;
+  margin: 0;
+  border-radius: 99px;
+  background-color: alpha(@ane_fg, 0.18);
+  border: none;
+}
+
+scrolledwindow > scrollbar slider:hover {
+  background-color: alpha(@ane_fg, 0.3);
+}
+
+scrolledwindow > undershoot.top,
+scrolledwindow > undershoot.bottom,
+scrolledwindow > overshoot.top,
+scrolledwindow > overshoot.bottom {
+  background: none;
+  box-shadow: none;
+}
