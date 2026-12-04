@@ -1,5 +1,8 @@
 /*
- * ANE Spotlight: default "frosted obsidian" glass theme.
+ * ANE Spotlight: default "frosted obsidian" glass theme, in the macOS 26
+ * Liquid Glass manner: a translucent tinted shell (let the compositor's blur
+ * do the frosting), a luminous top-down sheen, a specular rim brighter at the
+ * top than at the bottom, and capsule pills everywhere.
  *
  * The launcher appends, in this order, Omarchy colors (colors.toml /
  * spotifast.json), the rendered Omarchy template (ane-spotlight.css) and
@@ -19,7 +22,8 @@
 @define-color ane_surface rgba(255, 255, 255, 0.045);
 @define-color ane_surface_hover rgba(255, 255, 255, 0.08);
 @define-color ane_shadow rgba(0, 0, 0, 0.45);
-@define-color ane_well rgba(0, 0, 0, 0.27);       /* recessed panels: previews, snippets */
+@define-color ane_well rgba(0, 0, 0, 0.30);       /* recessed panels: previews, snippets */
+@define-color ane_rim #ffffff;                     /* specular light on glass edges and pills */
 
 /* ------------------------------------------------------------------ */
 /* Window and glass                                                    */
@@ -34,17 +38,53 @@ window.ane-window.background {
   border-radius: 0;
 }
 
+/* Liquid Glass shell. Keep the radius in step with the Hyprland window rule
+ * (rounding = 24), so the compositor's blur ends exactly at the glass edge. */
 .ane-glass {
-  background-color: alpha(@ane_bg, 0.88);
-  border: 1px solid @ane_hairline;
-  border-radius: 18px;
+  background-color: alpha(@ane_bg, 0.62);
+  background-image:
+    linear-gradient(180deg,
+      alpha(@ane_rim, 0.085) 0%,
+      alpha(@ane_rim, 0.025) 34%,
+      alpha(@ane_rim, 0.0) 62%,
+      alpha(@ane_bg, 0.10) 100%);
+  border: 1px solid;
+  border-color: alpha(@ane_rim, 0.22) alpha(@ane_rim, 0.15) alpha(@ane_rim, 0.07) alpha(@ane_rim, 0.15);
+  border-radius: 24px;
   box-shadow:
-    inset 0 1px 0 0 @ane_highlight,
-    0 10px 24px -8px @ane_shadow,
-    0 2px 6px 0 alpha(@ane_shadow, 0.5);
+    inset 0 1px 0 0 alpha(@ane_rim, 0.24),
+    inset 0 -1px 0 0 alpha(@ane_rim, 0.06),
+    inset 0 0 0 1px alpha(@ane_rim, 0.02),
+    0 14px 32px -10px @ane_shadow,
+    0 2px 8px 0 alpha(@ane_shadow, 0.45);
   color: @ane_fg;
   font-size: 13px;
 }
+
+/* A floating window is exactly the glass: no room for an outer shadow (the
+ * compositor draws its own), only the inner bevel. */
+window.floating .ane-glass {
+  box-shadow:
+    inset 0 1px 0 0 alpha(@ane_rim, 0.24),
+    inset 0 -1px 0 0 alpha(@ane_rim, 0.06),
+    inset 0 0 0 1px alpha(@ane_rim, 0.02);
+}
+
+/* Grab handle: drag to move, double-click to re-centre. */
+.ane-grab-zone { padding-top: 6px; }
+
+.ane-grab {
+  min-width: 36px;
+  min-height: 4px;
+  border-radius: 99px;
+  background-color: alpha(@ane_fg, 0.20);
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.12);
+  transition: background-color 140ms ease;
+}
+
+.ane-grab-zone:hover .ane-grab { background-color: alpha(@ane_fg, 0.36); }
+
+.tnum { font-feature-settings: "tnum"; }
 
 @keyframes ane-appear {
   from { opacity: 0; transform: translateY(-6px) scale(0.985); }
@@ -126,7 +166,7 @@ button.ane-icon-btn {
   min-width: 30px;
   min-height: 30px;
   padding: 0;
-  border-radius: 9px;
+  border-radius: 99px;
   background: none;
   border: none;
   box-shadow: none;
@@ -135,7 +175,8 @@ button.ane-icon-btn {
 }
 
 button.ane-icon-btn:hover {
-  background-color: @ane_surface_hover;
+  background-color: alpha(@ane_rim, 0.09);
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.14);
   color: @ane_fg;
 }
 
@@ -159,12 +200,12 @@ button.ane-icon-btn.recording {
 
 button.ane-btn {
   min-height: 28px;
-  padding: 0 11px;
-  border-radius: 8px;
-  border: 1px solid @ane_hairline;
-  background-color: @ane_surface;
+  padding: 0 13px;
+  border-radius: 99px;
+  border: 1px solid alpha(@ane_rim, 0.12);
+  background-color: alpha(@ane_rim, 0.06);
   background-image: none;
-  box-shadow: inset 0 1px 0 0 @ane_highlight;
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.14);
   color: @ane_fg;
   font-size: 12px;
   font-weight: 500;
@@ -172,8 +213,8 @@ button.ane-btn {
 }
 
 button.ane-btn:hover {
-  background-color: @ane_surface_hover;
-  border-color: alpha(@ane_fg, 0.18);
+  background-color: alpha(@ane_rim, 0.11);
+  border-color: alpha(@ane_rim, 0.20);
 }
 
 button.ane-btn:active { background-color: alpha(@ane_fg, 0.12); }
@@ -181,8 +222,10 @@ button.ane-btn:active { background-color: alpha(@ane_fg, 0.12); }
 button.ane-btn:disabled { opacity: 0.45; }
 
 button.ane-btn.accent {
-  background-color: alpha(@ane_accent, 0.88);
+  background-color: alpha(@ane_accent, 0.86);
+  background-image: linear-gradient(180deg, alpha(#ffffff, 0.16), alpha(#ffffff, 0.0) 60%);
   border-color: alpha(@ane_accent, 0.9);
+  box-shadow: inset 0 1px 0 0 alpha(#ffffff, 0.35), 0 4px 14px -6px alpha(@ane_accent, 0.6);
   color: #0b1220;
   font-weight: 600;
 }
@@ -199,15 +242,38 @@ button.ane-btn.ane:hover { background-color: alpha(@ane_accent, 0.19); }
 
 button.ane-btn image { -gtk-icon-size: 14px; }
 
+/* Hero buttons in Quick Look ("Copy Result ⏎", "Run Action ⏎"). */
+button.ane-btn.ane-hero-btn {
+  min-height: 34px;
+  padding: 0 16px 0 14px;
+  font-size: 13px;
+}
+
+.ane-btn-kbd {
+  font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", monospace;
+  font-size: 11px;
+  font-weight: 700;
+  min-height: 17px;
+  padding: 0 5px;
+  border-radius: 6px;
+  background-color: alpha(#000000, 0.14);
+  box-shadow: inset 0 -1px 0 0 alpha(#000000, 0.12);
+}
+
 button.ane-btn spinner { min-width: 12px; min-height: 12px; }
 
 /* ------------------------------------------------------------------ */
 /* Quick strip (empty query footer)                                    */
 /* ------------------------------------------------------------------ */
 
+.ane-quick-row {
+  padding: 0 12px 7px 16px;
+  min-height: 28px;
+}
+
 .ane-strip {
-  padding: 0 12px 10px 18px;
-  min-height: 32px;
+  padding: 0 12px 11px 18px;
+  min-height: 26px;
 }
 
 .ane-strip-label {
@@ -231,12 +297,12 @@ button.ane-btn spinner { min-width: 12px; min-height: 12px; }
 button.ane-chip,
 button.ane-pill {
   min-height: 24px;
-  padding: 0 9px;
+  padding: 0 10px;
   border-radius: 99px;
-  border: 1px solid @ane_hairline;
-  background-color: @ane_surface;
+  border: 1px solid alpha(@ane_rim, 0.11);
+  background-color: alpha(@ane_rim, 0.055);
   background-image: none;
-  box-shadow: none;
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.12);
   color: alpha(@ane_fg, 0.82);
   font-size: 11.5px;
   font-weight: 500;
@@ -245,9 +311,28 @@ button.ane-pill {
 
 button.ane-chip:hover,
 button.ane-pill:hover {
-  background-color: @ane_surface_hover;
+  background-color: alpha(@ane_rim, 0.12);
+  border-color: alpha(@ane_rim, 0.20);
   color: @ane_fg;
 }
+
+button.ane-chip { min-height: 22px; padding: 0 9px; font-size: 11px; }
+
+.ane-chip-count {
+  font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", monospace;
+  font-feature-settings: "tnum";
+  font-size: 10px;
+  font-weight: 600;
+  color: @ane_muted;
+}
+
+button.ane-pill.ane {
+  color: @ane_accent;
+  background-color: alpha(@ane_accent, 0.12);
+  border-color: alpha(@ane_accent, 0.30);
+}
+
+button.ane-pill.ane:hover { background-color: alpha(@ane_accent, 0.20); }
 
 button.ane-chip image,
 button.ane-pill image { -gtk-icon-size: 13px; }
@@ -307,8 +392,13 @@ button.ane-filter:hover {
 
 button.ane-filter:checked {
   color: @ane_fg;
-  background-color: alpha(@ane_accent, 0.16);
-  border-color: alpha(@ane_accent, 0.34);
+  background-color: alpha(@ane_rim, 0.13);
+  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.06), alpha(@ane_rim, 0.0));
+  border-color: alpha(@ane_rim, 0.16);
+  box-shadow:
+    inset 0 1px 0 0 alpha(@ane_rim, 0.24),
+    0 0 0 1px alpha(@ane_accent, 0.22),
+    0 3px 12px -5px alpha(@ane_accent, 0.55);
 }
 
 button.ane-filter image { -gtk-icon-size: 13px; }
@@ -335,7 +425,7 @@ list.ane-results {
 }
 
 list.ane-results > row.ane-row {
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 6px 8px;
   margin-bottom: 1px;
   background: none;
@@ -344,12 +434,19 @@ list.ane-results > row.ane-row {
 }
 
 list.ane-results > row.ane-row:hover {
-  background-color: @ane_surface;
+  background-color: alpha(@ane_rim, 0.05);
 }
 
+/* Selection: a floating frosted pill with a specular top edge and a soft
+ * accent glow, not a flat bar. */
 list.ane-results > row.ane-row:selected {
-  background-color: alpha(@ane_accent, 0.20);
-  box-shadow: inset 0 0 0 1px alpha(@ane_accent, 0.22);
+  background-color: alpha(@ane_rim, 0.13);
+  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.05), alpha(@ane_rim, 0.0));
+  box-shadow:
+    inset 0 1px 0 0 alpha(@ane_rim, 0.24),
+    inset 0 0 0 1px alpha(@ane_rim, 0.07),
+    0 0 0 1px alpha(@ane_accent, 0.24),
+    0 4px 14px -6px alpha(@ane_accent, 0.50);
 }
 
 .ane-section-label {
@@ -376,6 +473,28 @@ list.ane-results > row.ane-row:selected {
   background: none;
   border-color: transparent;
 }
+
+.ane-thumb.commands,
+.ane-thumb.web,
+.ane-thumb.calc {
+  border-radius: 10px;
+  background-color: alpha(@ane_rim, 0.08);
+  border-color: alpha(@ane_rim, 0.12);
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.16);
+}
+
+.ane-thumb.calc image { color: @ane_accent; }
+.ane-thumb.web image { color: alpha(@ane_accent, 0.95); }
+
+.ane-row-kbd { font-size: 10px; }
+
+.ane-row-hint {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: alpha(@ane_fg, 0.45);
+}
+
+row.ane-row:selected .ane-row-hint { color: @ane_accent; }
 
 .ane-row-title {
   font-size: 13px;
@@ -420,7 +539,7 @@ row.ane-row:selected .ane-match {
 .ane-preview { padding: 16px; }
 
 .ane-media {
-  border-radius: 12px;
+  border-radius: 16px;
   background-color: @ane_well;
   border: 1px solid alpha(@ane_fg, 0.07);
 }
@@ -461,7 +580,7 @@ row.ane-row:selected .ane-match {
 }
 
 .ane-snippet {
-  border-radius: 10px;
+  border-radius: 14px;
   background-color: @ane_well;
   border: 1px solid alpha(@ane_fg, 0.07);
 }
@@ -479,6 +598,45 @@ row.ane-row:selected .ane-match {
   font-size: 19px;
   font-weight: 600;
 }
+
+/* Calculator hero card */
+.ane-calc-card {
+  padding: 16px 20px 18px 20px;
+  border-radius: 18px;
+  background-color: @ane_well;
+  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.06), alpha(@ane_rim, 0.0) 55%);
+  border: 1px solid alpha(@ane_rim, 0.10);
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.16);
+}
+
+.ane-calc-expr {
+  font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", monospace;
+  font-size: 16px;
+  color: alpha(@ane_fg, 0.62);
+}
+
+.ane-calc-value {
+  font-size: 46px;
+  font-weight: 300;
+  letter-spacing: -0.5px;
+  color: @ane_fg;
+}
+
+.ane-calc-value.long { font-size: 34px; }
+.ane-calc-value.xlong { font-size: 24px; }
+
+/* Actions / web: icon on a small glass tile */
+.ane-action-tile {
+  min-width: 64px;
+  min-height: 64px;
+  border-radius: 18px;
+  background-color: alpha(@ane_rim, 0.08);
+  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.08), alpha(@ane_rim, 0.0));
+  border: 1px solid alpha(@ane_rim, 0.14);
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.24), 0 6px 18px -8px @ane_shadow;
+}
+
+.ane-action-tile image { color: @ane_accent; }
 
 .ane-result-line {
   font-size: 11.5px;
@@ -534,10 +692,11 @@ row.ane-row:selected .ane-match {
 
 .ane-card {
   padding: 10px 12px;
-  border-radius: 13px;
-  background-color: @ane_surface;
-  border: 1px solid alpha(@ane_fg, 0.07);
-  box-shadow: inset 0 1px 0 0 alpha(#ffffff, 0.035);
+  border-radius: 16px;
+  background-color: alpha(@ane_bg, 0.28);
+  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.05), alpha(@ane_rim, 0.015));
+  border: 1px solid alpha(@ane_rim, 0.09);
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.12);
 }
 
 .ane-card-title {
@@ -666,12 +825,13 @@ button.ane-seg:checked {
 
 .ane-toast {
   margin: 0 12px 10px 12px;
-  padding: 7px 12px;
-  border-radius: 10px;
+  padding: 7px 14px;
+  border-radius: 99px;
   font-size: 12px;
   color: @ane_fg;
-  background-color: alpha(@ane_fg, 0.07);
-  border: 1px solid @ane_hairline;
+  background-color: alpha(@ane_rim, 0.08);
+  border: 1px solid alpha(@ane_rim, 0.13);
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.18);
 }
 
 .ane-toast.ok    image { color: @ane_green; }

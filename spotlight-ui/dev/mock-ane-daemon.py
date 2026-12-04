@@ -2,14 +2,20 @@
 """Mock ane-spotlight daemon for UI development (no ANE, no models).
 
 Speaks the real IPC contract on $XDG_RUNTIME_DIR/ane-spotlight.sock:
-fuzzy-matches .desktop apps plus files under the given directories, fakes
-index progress, and "runs" upscale / bg_blur by copying the input file.
+fuzzy-matches .desktop apps, Omarchy actions ("commands") and files under the
+given directories, answers calculator / unit / base conversions ("calc") and
+URLs or g/yt/gh/wiki web shortcuts ("web"), fakes index progress, and "runs"
+upscale / bg_blur by copying the input file.
 
     dev/mock-ane-daemon.py [--socket PATH] [--warmup SECONDS] [DIR ...]
 """
 
 import argparse
+import ast
 import json
+import operator
+import re
+import urllib.parse
 import mimetypes
 import os
 import random
@@ -95,6 +101,117 @@ def scan(dirs, limit=4000):
     return items
 
 
+# Omarchy SUPER+SPACE menu actions (category "commands", shown as "Actions").
+COMMANDS = [
+    ("cmd:appearance.theme", "Theme", "Appearance · Theme", "preferences-desktop-theme-symbolic",
+     "omarchy-shell shell summon omarchy.image-picker '{\"source\":\"themes\"}'", "Super + Ctrl + T"),
+    ("cmd:appearance.background", "Wallpaper", "Appearance · Background", "preferences-desktop-wallpaper-symbolic",
+     "omarchy-shell shell summon omarchy.image-picker '{\"source\":\"backgrounds\"}'", "Super + Ctrl + Space"),
+    ("cmd:update.hardware.wifi", "Wi-Fi", "Update · Hardware", "network-wireless-symbolic", "omarchy-network-wifi", ""),
+    ("cmd:update.hardware.bluetooth", "Bluetooth", "Update · Hardware", "bluetooth-symbolic", "omarchy-bluetooth", ""),
+    ("cmd:update.hardware.audio", "Audio Output", "Update · Hardware", "audio-speakers-symbolic", "omarchy-audio-output-switch", ""),
+    ("cmd:trigger.capture.screenshot", "Screenshot", "Trigger · Capture", "camera-photo-symbolic",
+     "omarchy-capture-screenshot", "Print"),
+    ("cmd:system.lock", "Lock Screen", "System · Lock", "system-lock-screen-symbolic",
+     "omarchy-system-lock", "Super + Ctrl + L"),
+    ("cmd:system.suspend", "Sleep", "System · Suspend", "weather-clear-night-symbolic", "systemctl suspend", ""),
+    ("cmd:system.reboot", "Reboot", "System · Reboot", "system-reboot-symbolic", "systemctl reboot", ""),
+    ("cmd:system.shutdown", "Shutdown", "System · Shutdown", "system-shutdown-symbolic", "systemctl poweroff", ""),
+    ("cmd:learn.keybindings", "Keybindings", "Learn · Keybindings", "preferences-desktop-keyboard-shortcuts-symbolic",
+     "omarchy-shell shell summon omarchy.menu '{\"mode\":\"keybindings\"}'", "Super + K"),
+    ("cmd:omarchy.classic-menu", "Omarchy Classic Menu", "Open the original Omarchy root menu", "view-app-grid-symbolic",
+     "omarchy-menu toggle root", ""),
+]
+
+
+def command_items():
+    return [{"id": cid, "title": t, "subtitle": crumb, "category": "commands", "icon": icon, "exec": exe,
+             "shortcut": keys, "snippet": f"Runs {exe}"} for cid, t, crumb, icon, exe, keys in COMMANDS]
+
+
+_OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+        ast.Mod: operator.mod, ast.Pow: operator.pow, ast.FloorDiv: operator.floordiv}
+UNITS = {  # unit -> (dimension, factor to SI base)
+    "mm": ("len", 0.001), "cm": ("len", 0.01), "m": ("len", 1.0), "km": ("len", 1000.0),
+    "in": ("len", 0.0254), "ft": ("len", 0.3048), "yd": ("len", 0.9144), "mi": ("len", 1609.344),
+    "g": ("mass", 0.001), "kg": ("mass", 1.0), "lb": ("mass", 0.45359237), "oz": ("mass", 0.028349523125),
+    "ml": ("vol", 0.001), "l": ("vol", 1.0), "gal": ("vol", 3.785411784),
+    "kb": ("data", 1e3), "mb": ("data", 1e6), "gb": ("data", 1e9), "tb": ("data", 1e12),
+}
+
+
+def _ev(n):
+    if isinstance(n, ast.Expression):
+        return _ev(n.body)
+    if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
+        return n.value
+    if isinstance(n, ast.BinOp) and type(n.op) in _OPS:
+        return _OPS[type(n.op)](_ev(n.left), _ev(n.right))
+    if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)):
+        return -_ev(n.operand) if isinstance(n.op, ast.USub) else _ev(n.operand)
+    raise ValueError("unsupported")
+
+
+def _fmt(v):
+    if isinstance(v, float) and v.is_integer() and abs(v) < 1e15:
+        v = int(v)
+    return (f"{v:,}" if isinstance(v, int) else f"{v:,.6g}"), str(v if isinstance(v, int) else round(v, 10))
+
+
+def calc(q):
+    """24 * 365 · 180 cm to ft · 0xff to dec · 100 f to c"""
+    s = q.strip().lower()
+    m = re.match(r"^(0x[0-9a-f]+|0b[01]+|0o[0-7]+|\d+)\s+(?:to|in)\s+(dec|hex|bin|oct)$", s)
+    if m:
+        v = int(m.group(1), 0)
+        out = {"dec": str(v), "hex": hex(v), "bin": bin(v), "oct": oct(v)}[m.group(2)]
+        return {"title": out if m.group(2) != "dec" else f"{v:,}", "copy_text": out,
+                "subtitle": f"{m.group(1)} → {m.group(2)}", "match_reason": "Base converter"}
+    m = re.match(r"^(-?[\d.]+)\s*(°?[cf])\s+(?:to|in)\s+(°?[cf])$", s)
+    if m:
+        v, a, b = float(m.group(1)), m.group(2)[-1], m.group(3)[-1]
+        r = v * 9 / 5 + 32 if (a, b) == ("c", "f") else (v - 32) * 5 / 9 if (a, b) == ("f", "c") else v
+        pretty, raw = _fmt(round(r, 2))
+        return {"title": f"{pretty} °{b.upper()}", "copy_text": raw,
+                "subtitle": f"{m.group(1)} °{a.upper()} → °{b.upper()}", "match_reason": "Unit converter"}
+    m = re.match(r"^(-?[\d.]+)\s*([a-z]+)\s+(?:to|in)\s+([a-z]+)$", s)
+    if m and m.group(2) in UNITS and m.group(3) in UNITS and UNITS[m.group(2)][0] == UNITS[m.group(3)][0]:
+        v = float(m.group(1)) * UNITS[m.group(2)][1] / UNITS[m.group(3)][1]
+        pretty, raw = _fmt(round(v, 4))
+        return {"title": f"{pretty} {m.group(3)}", "copy_text": raw,
+                "subtitle": f"{m.group(1)} {m.group(2)} → {m.group(3)}", "match_reason": "Unit converter"}
+    if re.fullmatch(r"[\d\s.+\-*/%()^×÷,]+", s) and re.search(r"\d", s) and re.search(r"[+\-*/%^×÷]", s):
+        try:
+            v = _ev(ast.parse(s.replace("×", "*").replace("÷", "/").replace("^", "**").replace(",", ""),
+                              mode="eval"))
+        except (ValueError, SyntaxError, ZeroDivisionError, OverflowError):
+            return None
+        pretty, raw = _fmt(v)
+        expr = re.sub(r"\s*([+\-*/×÷%^])\s*", r" \1 ", q.strip()).replace("*", "×").replace("/", "÷")
+        return {"title": pretty, "copy_text": raw, "expression": re.sub(r"\s+", " ", expr),
+                "subtitle": re.sub(r"\s+", " ", expr), "match_reason": "Calculator"}
+    return None
+
+
+WEB = {"g": ("Google", "https://www.google.com/search?q="), "yt": ("YouTube", "https://www.youtube.com/results?search_query="),
+       "gh": ("GitHub", "https://github.com/search?q="), "wiki": ("Wikipedia", "https://en.wikipedia.org/w/index.php?search=")}
+
+
+def web(q):
+    s = q.strip()
+    head, _, rest = s.partition(" ")
+    if head.lower() in WEB and rest.strip():
+        name, base = WEB[head.lower()]
+        url = base + urllib.parse.quote_plus(rest.strip())
+        return {"title": f"Search {name} for “{rest.strip()}”", "subtitle": url, "url": url,
+                "match_reason": f"Web · {name}", "icon": "web-browser-symbolic"}
+    if " " not in s and re.match(r"^(https?://\S+|(?:[\w-]+\.)+[a-z]{2,}(?:/\S*)?)$", s, re.I):
+        url = s if "://" in s else "https://" + s
+        return {"title": f"Open {s}", "subtitle": url, "url": url, "match_reason": "Web · URL",
+                "snippet": "Opens in your default browser."}
+    return None
+
+
 def score(q, item):
     if not q:
         return 0.5 + random.random() * 0.1
@@ -114,13 +231,13 @@ class Mock:
     def __init__(self, dirs, warmup):
         self.started = time.monotonic()
         self.warmup = warmup
-        self.items = load_apps() + scan(dirs)
+        self.items = load_apps() + command_items() + scan(dirs)
         self.voice = True
         self.recording = False
         self.reindex_until = 0.0
 
     def counts(self):
-        c = {k: 0 for k in ("apps", "images", "videos", "docs", "files")}
+        c = {k: 0 for k in ("apps", "commands", "images", "videos", "docs", "files")}
         for it in self.items:
             c[it["category"]] += 1
         return c
@@ -131,23 +248,35 @@ class Mock:
             return {"ok": False, "message": "warming up"}
         if op == "search":
             t0 = time.perf_counter()
-            q = str(req.get("query", "")).strip().lower()
+            raw = str(req.get("query", ""))
+            q = raw.strip().lower()
             cat = req.get("category", "all")
             pool = [i for i in self.items if cat in ("all", i["category"])]
+            instant = []
+            if cat == "all" and q:
+                c = calc(raw)
+                if c:
+                    instant.append(dict(c, id="calc:" + q, category="calc", score=1.0))
+                w = web(raw)
+                if w:
+                    instant.append(dict(w, id="web:" + w["url"], category="web", score=0.99))
             if q:
                 ranked = [(score(q, i), i) for i in pool]
                 ranked = [(s, i) for s, i in ranked if s > 0]
                 ranked.sort(key=lambda t: -t[0])
+            elif cat == "commands":
+                ranked = [(0.0, i) for i in pool]
             else:
-                ranked = sorted(((0.0, i) for i in pool if i["category"] != "apps"),
+                ranked = sorted(((0.0, i) for i in pool if i["category"] not in ("apps", "commands")),
                                 key=lambda t: -t[1].get("mtime", 0)) or [(0.0, i) for i in pool]
-            out = []
+            out = list(instant)
             for s, i in ranked[: int(req.get("limit", 24))]:
                 r = dict(i, score=round(s, 2))
                 r["match_reason"] = f"Clipstral {round(s * 100)}%" if s else "Recent"
                 out.append(r)
             time.sleep(0.004)
-            return {"ok": True, "query_ms": (time.perf_counter() - t0) * 1000 + 3.0,
+            ms = (time.perf_counter() - t0) * 1000 + 3.0
+            return {"ok": True, "query_ms": ms, "ane_ms": round(ms * 0.4, 2),
                     "mode": "clipstral+fuzzy", "results": out}
         if op == "status":
             c = self.counts()
@@ -184,6 +313,9 @@ class Mock:
                 shutil.copyfile(src, out)
                 return {"ok": True, "message": "saved", "out_path": str(out),
                         "ane_ms": round((time.perf_counter() - t0) * 1000 / 14, 1)}
+            if act == "copy_text":
+                text = str(req.get("text", ""))
+                return {"ok": bool(text), "message": f"copied {len(text)} chars" if text else "nothing to copy"}
             if act in ("open", "reveal"):
                 return {"ok": False, "message": "mock daemon does not launch; UI falls back locally"}
             return {"ok": False, "message": f"unknown action {act}"}

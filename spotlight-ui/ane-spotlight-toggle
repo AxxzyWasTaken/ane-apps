@@ -1,5 +1,6 @@
 #!/bin/sh
-# Instant show/hide for ANE Spotlight (bind it to SUPER+D).
+# Instant show/hide for ANE Spotlight (bind it to SUPER+SPACE in place of the Omarchy menu).
+# A visible HUD that lost focus is brought back to the front instead of hidden.
 #   ane-spotlight-toggle            toggle the search HUD
 #   ane-spotlight-toggle --studio   toggle straight into ANE Studio
 # A running instance gets a signal (no Python start-up, a few ms); otherwise

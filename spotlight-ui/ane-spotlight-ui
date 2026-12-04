@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """ANE Spotlight: floating glass launcher, multimodal search HUD and ANE Studio.
 
-GTK4 + gtk4-layer-shell + libadwaita front end for the ane-spotlight daemon
-($XDG_RUNTIME_DIR/ane-spotlight.sock, newline-delimited JSON).
+GTK4 + libadwaita front end for the ane-spotlight daemon
+($XDG_RUNTIME_DIR/ane-spotlight.sock, newline-delimited JSON). A drop-in
+replacement for the Omarchy SUPER+SPACE menu: apps, Omarchy actions, files,
+calculator and web shortcuts in one box.
 
     ane-spotlight-ui                 open the HUD (Esc closes it, process exits)
     ane-spotlight-ui --daemon        stay resident and hidden; toggles are instant
     ane-spotlight-ui --toggle        show/hide the running instance (or start one)
     ane-spotlight-ui --panel studio  open straight into ANE Studio
+    ane-spotlight-ui --layer-shell   pinned overlay layer surface (not draggable)
 
-Everything (results, previews, studio, toasts) lives inside one top-level
-layer-shell surface: no popovers, tooltips or other subsurface popups.
+By default the HUD is an undecorated floating window (app_id
+org.aurora.AneSpotlight) that can be dragged anywhere by its grab handle or
+any empty part of its chrome. Everything (results, previews, studio, toasts)
+lives inside that one surface: no popovers, tooltips or other subsurface popups.
 """
 
 from __future__ import annotations
@@ -35,37 +40,68 @@ APP_NAME = "ANE Spotlight"
 LAYER_NAMESPACE = "ane-spotlight"
 
 GLASS_W = 780            # visible glass width
-SHADOW_X = 18            # transparent margin for the drop shadow (left/right)
-SHADOW_TOP = 6
-SHADOW_BOTTOM = 30
-TOP_MARGIN = 120         # glass top edge distance from the monitor top
+SHADOW_X = 18            # transparent margin for the drop shadow (layer-shell mode only;
+SHADOW_TOP = 6           # a floating window is exactly the glass, so the compositor's
+SHADOW_BOTTOM = 30       # blur and rounding line up with it)
+TOP_MARGIN = 120         # layer-shell: glass top edge distance from the monitor top
+TOP_FRACTION = 0.16      # floating: re-centre puts the glass top at 16 % of the monitor height
 SEARCH_H = 68            # compact pill height
 SPLIT_H = 404            # results + preview area (glass ~520 px when expanded)
 STUDIO_H = 450
 LIST_W = 358             # ~46 % of the glass
 DEBOUNCE_MS = 60
 SEARCH_LIMIT = 24
-PLACEHOLDER = "Search apps, images, videos, notes, everything… (Clipstral ANE)"
+PLACEHOLDER = "Search apps, actions, files, the web… or calculate (Clipstral ANE)"
+AUTOHIDE_GRACE_MS = 160  # floating mode: hide this long after focus moves elsewhere
 
 CATEGORIES = (
-    # key, label, icon (with fallbacks)
+    # key, label, icon (with fallbacks); "commands" is shown as "Actions"
     ("all", "All", ("view-grid-symbolic", "view-app-grid-symbolic")),
     ("apps", "Apps", ("view-app-grid-symbolic", "application-x-executable-symbolic")),
+    ("commands", "Actions", ("system-run-symbolic", "utilities-terminal-symbolic", "emblem-system-symbolic")),
     ("images", "Images", ("image-x-generic-symbolic",)),
     ("videos", "Videos", ("video-x-generic-symbolic", "camera-video-symbolic")),
     ("docs", "Docs", ("x-office-document-symbolic", "text-x-generic-symbolic")),
     ("files", "Files", ("folder-symbolic", "folder-documents-symbolic")),
 )
 CATEGORY_KEYS = [c[0] for c in CATEGORIES]
+CATEGORY_NAME = {c[0]: c[1] for c in CATEGORIES}
 CATEGORY_ICON = {c[0]: c[2] for c in CATEGORIES}
+# Result-only categories (no filter tab): instant answers from the daemon.
+CATEGORY_ICON["calc"] = ("accessories-calculator-symbolic", "accessories-calculator", "input-dialpad-symbolic")
+CATEGORY_ICON["web"] = ("web-browser-symbolic", "network-workgroup-symbolic", "emblem-web")
+RESULT_CATEGORIES = set(CATEGORY_KEYS) | {"calc", "web"}
+
+# Landing-strip quick actions: (id, label, icons, kind, payload). "open" goes to the
+# daemon as action:open (id + exec, so frecency counts it) with a local exec fallback.
+QUICK_ACTIONS = (
+    ("cmd:appearance.theme", "Themes", ("preferences-desktop-theme-symbolic", "applications-graphics-symbolic"),
+     "open", "omarchy-shell shell summon omarchy.image-picker '{\"source\":\"themes\"}'"),
+    ("cmd:appearance.background", "Wallpaper", ("preferences-desktop-wallpaper-symbolic", "image-x-generic-symbolic"),
+     "open", "omarchy-shell shell summon omarchy.image-picker '{\"source\":\"backgrounds\"}'"),
+    ("cmd:system.lock", "Lock", ("system-lock-screen-symbolic", "changes-prevent-symbolic"),
+     "open", "omarchy-system-lock"),
+    ("cmd:learn.keybindings", "Keybindings", ("preferences-desktop-keyboard-shortcuts-symbolic",
+                                              "input-keyboard-symbolic"),
+     "open", "omarchy-shell shell summon omarchy.menu '{\"mode\":\"keybindings\"}'"),
+    ("ane.dictate", "Dictate", ("audio-input-microphone-symbolic", "input-keyboard-symbolic"), "dictate", ""),
+    ("ane.studio", "ANE Studio", ("preferences-system-symbolic", "emblem-system-symbolic"), "studio", ""),
+)
 
 
 # ---------------------------------------------------------------------------
 # gtk4-layer-shell must be loaded before libwayland-client, i.e. before Gtk.
 # ---------------------------------------------------------------------------
 
-def _preload_layer_shell() -> bool:
+def _want_layer_shell() -> bool:
+    """Layer shell is opt-in: --layer-shell or ANE_SPOTLIGHT_LAYER_SHELL=1."""
     if os.environ.get("ANE_SPOTLIGHT_NO_LAYER_SHELL") or "--no-layer-shell" in sys.argv:
+        return False
+    return "--layer-shell" in sys.argv or os.environ.get("ANE_SPOTLIGHT_LAYER_SHELL", "") not in ("", "0")
+
+
+def _preload_layer_shell() -> bool:
+    if not _want_layer_shell():
         return False
     if not os.environ.get("WAYLAND_DISPLAY"):
         return False
@@ -93,6 +129,29 @@ try:
     from gi.repository import Adw  # noqa: E402
 except (ValueError, ImportError):
     Adw = None
+
+# PyGObject 3.52+ deprecates GLib.unix_signal_add and Gio.DesktopAppInfo in
+# favour of the GLibUnix / GioUnix namespaces; older stacks only have the former.
+try:
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix  # noqa: E402
+except (ValueError, ImportError):
+    GLibUnix = None
+try:
+    gi.require_version("GioUnix", "2.0")
+    from gi.repository import GioUnix  # noqa: E402
+    DesktopAppInfo = GioUnix.DesktopAppInfo
+except (ValueError, ImportError, AttributeError):
+    DesktopAppInfo = Gio.DesktopAppInfo
+
+
+def unix_signal_add(signum: int, handler, data) -> int:
+    fn = None
+    if GLibUnix is not None:
+        fn = getattr(GLibUnix, "signal_add", None) or getattr(GLibUnix, "signal_add_full", None)
+    if fn is None:
+        fn = GLib.unix_signal_add
+    return fn(GLib.PRIORITY_DEFAULT, signum, handler, data)
 
 LayerShell = None
 if LAYER_SHELL_LOADED:
@@ -155,10 +214,12 @@ FALLBACK_CSS = """
 @define-color ane_red #f87171; @define-color ane_hairline rgba(255,255,255,0.11);
 @define-color ane_highlight rgba(255,255,255,0.07); @define-color ane_surface rgba(255,255,255,0.045);
 @define-color ane_surface_hover rgba(255,255,255,0.08); @define-color ane_shadow rgba(0,0,0,0.45);
-@define-color ane_well rgba(0,0,0,0.27);
+@define-color ane_well rgba(0,0,0,0.30); @define-color ane_rim #ffffff;
 window.ane-window { background: none; background-color: transparent; }
-.ane-glass { background-color: alpha(@ane_bg, 0.88); border: 1px solid @ane_hairline;
-  border-radius: 18px; color: @ane_fg; }
+.ane-glass { background-color: alpha(@ane_bg, 0.62); border: 1px solid alpha(@ane_rim, 0.18);
+  border-radius: 24px; color: @ane_fg; box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.24); }
+.ane-grab { min-width: 36px; min-height: 4px; border-radius: 99px; background-color: alpha(@ane_fg, 0.2); }
+.ane-grab-zone { padding-top: 6px; }
 text.ane-search-entry { font-size: 18px; background: none; }
 .dim, .ane-row-sub, .ane-strip-label, .ane-card-sub { color: @ane_muted; }
 list.ane-results { background: none; }
@@ -169,10 +230,15 @@ list.ane-results > row:selected { background-color: alpha(@ane_accent, 0.2); bor
 
 # Light Omarchy themes: recessed panels and shadows must not go muddy grey.
 LIGHT_CSS = """
-/* light theme adjustments */
+/* light theme adjustments: denser glass, white specular pills that read on it */
 @define-color ane_well alpha(@ane_fg, 0.05);
 @define-color ane_shadow rgba(0, 0, 0, 0.18);
 @define-color ane_highlight rgba(255, 255, 255, 0.5);
+.ane-glass { background-color: alpha(@ane_bg, 0.70); }
+list.ane-results > row.ane-row:selected,
+button.ane-filter:checked { background-color: alpha(@ane_rim, 0.55); }
+button.ane-chip, button.ane-pill, button.ane-btn { background-color: alpha(@ane_rim, 0.35); }
+.ane-card, .ane-calc-card { background-color: alpha(@ane_rim, 0.30); }
 """
 
 
@@ -213,7 +279,12 @@ def _colors_to_css(flat: dict) -> str:
             if value:
                 value = value if value.startswith("#") else "#" + value
                 if HEX_RE.match(value):
-                    lines.append(f"@define-color {name} {value};")
+                    if name == "ane_muted":
+                        # Theme "muted" colours are often too dim for text on
+                        # translucent glass: pull them 40 % toward the foreground.
+                        lines.append(f"@define-color ane_muted mix({value}, @ane_fg, 0.4);")
+                    else:
+                        lines.append(f"@define-color {name} {value};")
                     break
     if any(line.startswith("@define-color ane_fg") for line in lines):
         lines += [
@@ -372,6 +443,10 @@ class Result:
     exec: str = ""
     size_bytes: int | None = None
     mtime: float | None = None
+    url: str = ""            # web results (falls back to a "://" path or exec)
+    copy_text: str = ""      # calc results: the raw value Enter copies
+    expression: str = ""     # calc results: pretty input ("24 × 365"); else the subtitle
+    shortcut: str = ""       # commands: key hint ("Super + Ctrl + T")
 
     @classmethod
     def from_json(cls, d: dict) -> "Result":
@@ -387,15 +462,90 @@ class Result:
                 return None
 
         cat = s("category").lower() or "files"
-        if cat not in CATEGORY_KEYS:
+        if cat in ("actions", "command", "action"):
+            cat = "commands"
+        if cat not in RESULT_CATEGORIES:
             cat = "files"
         title = s("title") or (Path(s("path")).name if s("path") else s("id"))
+        url = s("url")
+        expression = s("expression")
+        if cat == "calc" and not expression:
+            # ane-spotlightd sends "24*365 · Press Enter to copy" as the subtitle
+            expression = s("subtitle").split(" · ")[0].strip()
+        if cat == "web" and not url:
+            url = next((v for v in (s("path"), s("exec")) if "://" in v), "")
         return cls(
             id=s("id"), title=title, subtitle=s("subtitle"), path=s("path"), category=cat,
             mime=s("mime"), score=num("score", float) or 0.0, match_reason=s("match_reason"),
             snippet=s("snippet"), thumb=s("thumb"), icon=s("icon"), exec=s("exec"),
             size_bytes=num("size_bytes", int), mtime=num("mtime", float),
+            url=url, copy_text=s("copy_text"), expression=expression,
+            shortcut=s("shortcut") or s("hotkey") or s("keys"),
         )
+
+    @property
+    def is_file(self) -> bool:
+        return self.category in ("images", "videos", "docs", "files")
+
+    def copy_value(self) -> str:
+        """What Enter / Ctrl+C copies for a calc result."""
+        return (self.copy_text or self.snippet or self.title).strip()
+
+
+# ---------------------------------------------------------------------------
+# Instant answers used when the daemon is down (it normally sends calc / web)
+# ---------------------------------------------------------------------------
+
+_CALC_OK_RE = re.compile(r"^[\d\s.+\-*/%()^×÷,_xXa-fA-FoObB]+$")
+_URL_RE = re.compile(r"^(https?://\S+|(?:[\w-]+\.)+[a-z]{2,}(?:/\S*)?)$", re.IGNORECASE)
+
+
+def _fmt_number(v) -> str:
+    if isinstance(v, int) or (isinstance(v, float) and v.is_integer() and abs(v) < 1e15):
+        return f"{int(v):,}"
+    return f"{v:,.10g}" if abs(v) < 1e15 else f"{v:.6g}"
+
+
+def local_instant(query: str) -> list[Result]:
+    """Tiny offline calculator (plain arithmetic) and URL opener."""
+    q = query.strip()
+    out: list[Result] = []
+    if q and any(ch.isdigit() for ch in q) and _CALC_OK_RE.match(q) and re.search(r"[+\-*/%^×÷()]", q):
+        import ast
+        import operator as op
+        ops = {ast.Add: op.add, ast.Sub: op.sub, ast.Mult: op.mul, ast.Div: op.truediv,
+               ast.Mod: op.mod, ast.Pow: op.pow, ast.FloorDiv: op.floordiv}
+
+        def ev(n):
+            if isinstance(n, ast.Expression):
+                return ev(n.body)
+            if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
+                return n.value
+            if isinstance(n, ast.BinOp) and type(n.op) in ops:
+                left, right = ev(n.left), ev(n.right)
+                if isinstance(n.op, ast.Pow) and abs(right) > 64:
+                    raise ValueError("exponent too large")
+                return ops[type(n.op)](left, right)
+            if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)):
+                v = ev(n.operand)
+                return -v if isinstance(n.op, ast.USub) else v
+            raise ValueError("unsupported")
+
+        expr = q.replace("×", "*").replace("÷", "/").replace("^", "**").replace(",", "").replace("_", "")
+        try:
+            v = ev(ast.parse(expr, mode="eval"))
+            if isinstance(v, float) and v.is_integer() and abs(v) < 1e15:
+                v = int(v)
+            pretty = re.sub(r"\s*([+\-*/×÷%^])\s*", r" \1 ", q).replace("*", "×").replace("/", "÷")
+            out.append(Result(id="calc:local", title=_fmt_number(v), subtitle=re.sub(r"\s+", " ", pretty).strip(),
+                              category="calc", copy_text=str(v), score=1.0, match_reason="Calculator"))
+        except (ValueError, SyntaxError, ZeroDivisionError, OverflowError, TypeError, RecursionError):
+            pass
+    if q and " " not in q and _URL_RE.match(q):
+        url = q if "://" in q else "https://" + q
+        out.append(Result(id="web:" + url, title=f"Open {q}", subtitle=url, category="web", url=url,
+                          score=0.99, match_reason="Web"))
+    return out
 
 
 _FIELD_CODE_RE = re.compile(r"%[fFuUdDnNickvm]")
@@ -420,7 +570,7 @@ class LocalApps:
                 extra = " ".join(filter(None, [
                     info.get_description() or "",
                     info.get_executable() or "",
-                    " ".join(info.get_keywords() or []) if isinstance(info, Gio.DesktopAppInfo) else "",
+                    " ".join(info.get_keywords() or []) if hasattr(info, "get_keywords") else "",
                 ]))
                 apps.append((name, extra.lower(), info))
             except Exception:  # noqa: BLE001 - broken .desktop files
@@ -460,7 +610,7 @@ class LocalApps:
         out = []
         for sc, name, info in scored[:limit]:
             icon = info.get_icon()
-            path = info.get_filename() if isinstance(info, Gio.DesktopAppInfo) else ""
+            path = info.get_filename() if hasattr(info, "get_filename") else ""
             out.append(Result(
                 id=info.get_id() or name, title=name,
                 subtitle=info.get_description() or (info.get_executable() or ""),
@@ -556,6 +706,14 @@ def human_size(n) -> str:
             return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
         n /= 1024
     return "—"
+
+
+def _compact_count(n: int) -> str:
+    if n >= 10_000:
+        return f"{n / 1000:.0f}k"
+    if n >= 1000:
+        return f"{n / 1000:.1f}k".replace(".0k", "k")
+    return str(n)
 
 
 def human_time(ts) -> str:
@@ -718,19 +876,37 @@ class ResultRow(Gtk.ListBoxRow):
             images.load(src, 72, self._on_thumb, square=True)
 
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER, hexpand=True)
-        text.append(label(result.title, ("ane-row-title",), ellipsize=Pango.EllipsizeMode.END))
-        sub = result.subtitle or short_path(result.path) or result.match_reason
+        if result.category == "calc":
+            sub = result.expression or result.subtitle
+            text.append(label(f"= {result.title}", ("ane-row-title", "tnum"), ellipsize=Pango.EllipsizeMode.END))
+        else:
+            text.append(label(result.title, ("ane-row-title",), ellipsize=Pango.EllipsizeMode.END))
+            sub = result.subtitle or (short_path(result.path) if result.is_file else "") or \
+                result.url or result.match_reason
         if sub:
             text.append(label(sub, ("ane-row-sub",), ellipsize=Pango.EllipsizeMode.MIDDLE))
         box.append(text)
 
-        if result.score > 0:
+        if result.category == "commands" and result.shortcut:
+            box.append(label(result.shortcut, ("ane-kbd", "ane-row-kbd"), xalign=0.5, valign=Gtk.Align.CENTER))
+        elif result.category in ("calc", "web", "commands"):
+            hint = {"calc": "Copy", "web": "Open", "commands": "Run"}[result.category]
+            box.append(label(hint, ("ane-row-hint",), xalign=0.5, valign=Gtk.Align.CENTER))
+        elif result.score > 0:
             pct = max(0, min(100, round(result.score * 100)))
             box.append(label(f"{pct}%", ("ane-match",), xalign=0.5, valign=Gtk.Align.CENTER))
 
     def _set_icon(self) -> None:
         r = self.result
-        if r.category == "apps":
+        if r.category in ("commands", "web", "calc"):
+            self.thumb.add_css_class(r.category)
+            img = Gtk.Image(pixel_size=18)
+            if r.icon.startswith("/") and os.path.isfile(r.icon):
+                img.set_from_file(r.icon)
+            else:
+                names = ((r.icon,) if r.icon else ()) + CATEGORY_ICON[r.category]
+                img.set_from_icon_name(pick_icon(names))
+        elif r.category == "apps":
             self.thumb.add_css_class("app")
             img = Gtk.Image(pixel_size=32)
             if r.icon.startswith("/") and os.path.isfile(r.icon):
@@ -798,20 +974,30 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self.tool_mode = "upscale"
         self._tool_out = ""
         self._dialog_open = False
+        self._dnd_hover = False      # a file is being dragged over the Studio dropzone
+        self._drag_ok = False
+        self._moved_at = 0.0         # last compositor move (focus may blink meanwhile)
+        self._autohide_id = 0
+        self._lost_focus = False     # was active since it was shown, then another window took over
+        self._count_chips: dict[str, Gtk.Label] = {}
 
         self.add_css_class("ane-window")
         self.set_decorated(False)
         self.set_resizable(False)
-        self.set_default_size(GLASS_W + 2 * SHADOW_X, 1)
         self._setup_layer_shell()
+        self.pad_x, self.pad_top, self.pad_bottom = \
+            (SHADOW_X, SHADOW_TOP, SHADOW_BOTTOM) if self.layer_shell else (0, 0, 0)
+        self.add_css_class("layer" if self.layer_shell else "floating")
+        self.set_default_size(GLASS_W + 2 * self.pad_x, 1)
         self._build()
         self._install_keys()
         self.connect("close-request", self._on_close_request)
+        self.connect("notify::is-active", self._on_active_changed)
 
     # ---- surface ---------------------------------------------------------
 
     def _setup_layer_shell(self) -> None:
-        if LayerShell is None or self.app.args.no_layer_shell:
+        if LayerShell is None or not self.app.args.layer_shell:
             return
         try:
             if not LayerShell.is_supported():
@@ -835,11 +1021,134 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             self._resize_tick = self.add_tick_callback(self._on_resize_tick)
 
     def _on_resize_tick(self, _widget, _clock) -> bool:
-        self.set_default_size(GLASS_W + 2 * SHADOW_X, 1)
+        self.set_default_size(GLASS_W + 2 * self.pad_x, 1)
         if time.monotonic() > self._resize_until:
             self._resize_tick = 0
             return GLib.SOURCE_REMOVE
         return GLib.SOURCE_CONTINUE
+
+    # ---- dragging (floating mode) ------------------------------------------
+
+    # Presses on these never start a window move: they keep their own meaning.
+    _INTERACTIVE = (Gtk.Text, Gtk.Editable, Gtk.Button, Gtk.Switch, Gtk.ListBoxRow,
+                    Gtk.Scrollbar, Gtk.Range, Gtk.DropDown)
+
+    def _make_draggable(self, widget: Gtk.Widget, handle=False) -> None:
+        """Drag `widget` (or its empty background) to move the window anywhere.
+
+        A GestureDrag starts the compositor move only once the pointer has
+        travelled past the DnD threshold, so plain clicks and double-clicks on
+        the same area still work. The move itself is Gdk.Toplevel.begin_move:
+        the compositor drags the surface (native refresh rate, no client
+        round trips), and SUPER + drag in Hyprland keeps working as well.
+        """
+        drag = Gtk.GestureDrag(button=Gdk.BUTTON_PRIMARY)
+        drag.connect("drag-begin", self._on_drag_begin, handle)
+        drag.connect("drag-update", self._on_drag_update)
+        widget.add_controller(drag)
+        if handle:
+            click = Gtk.GestureClick(button=Gdk.BUTTON_PRIMARY)
+            click.connect("pressed", lambda _g, n, _x, _y: n == 2 and self.recenter())
+            widget.add_controller(click)
+            widget.set_cursor_from_name("grab")
+
+    def _on_drag_begin(self, gesture, x, y, handle) -> None:
+        self._drag_ok = False
+        if self.layer_shell:
+            return  # layer surfaces are pinned by their anchors: nothing to move
+        widget = gesture.get_widget()
+        if not handle:
+            hit = widget.pick(x, y, Gtk.PickFlags.DEFAULT)
+            while hit is not None and hit is not widget:
+                if isinstance(hit, self._INTERACTIVE):
+                    return
+                hit = hit.get_parent()
+        self._drag_ok = True
+
+    def _on_drag_update(self, gesture, dx, dy) -> None:
+        if not self._drag_ok:
+            return
+        settings = Gtk.Settings.get_default()
+        threshold = settings.get_property("gtk-dnd-drag-threshold") if settings else 8
+        if dx * dx + dy * dy < max(3, threshold * 0.5) ** 2:
+            return
+        self._drag_ok = False
+        ok, sx, sy = gesture.get_start_point()
+        widget = gesture.get_widget()
+        surface = self.get_surface()
+        if not ok or surface is None or not isinstance(surface, Gdk.Toplevel):
+            return
+        px, py = sx, sy
+        try:
+            got, pt = widget.compute_point(self, Graphene.Point().init(sx, sy))
+            if got:
+                px, py = pt.x, pt.y
+        except (AttributeError, TypeError):
+            pass
+        tx, ty = self.get_surface_transform()
+        device = gesture.get_device()
+        button = gesture.get_current_button() or Gdk.BUTTON_PRIMARY
+        stamp = gesture.get_current_event_time()
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        gesture.reset()
+        if device is None:
+            return
+        self._moved_at = time.monotonic()
+        try:
+            surface.begin_move(device, button, px + tx, py + ty, stamp)
+        except Exception as exc:  # noqa: BLE001 - never break input over a move request
+            log("begin_move failed:", exc)
+
+    def recenter(self) -> None:
+        """Snap back to the default spot (Hyprland only; ignored elsewhere)."""
+        if self.layer_shell or not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") \
+                or not GLib.find_program_in_path("hyprctl"):
+            return
+        x = y = None
+        display, surface = self.get_display(), self.get_surface()
+        if display is not None and surface is not None:
+            mon = display.get_monitor_at_surface(surface)
+            if mon is not None:
+                geo = mon.get_geometry()
+                x = geo.x + max(0, (geo.width - self.get_width()) // 2)
+                y = geo.y + round(geo.height * TOP_FRACTION)
+        if x is not None:
+            lua = f"hl.dsp.window.move({{ x = {x}, y = {y} }})"
+            cmd = (f"hyprctl dispatch '{lua}' >/dev/null 2>&1 || "
+                   f"hyprctl dispatch moveactive exact {x} {y} >/dev/null 2>&1 || "
+                   "hyprctl dispatch centerwindow >/dev/null 2>&1")
+        else:
+            cmd = ("hyprctl dispatch 'hl.dsp.window.center()' >/dev/null 2>&1 || "
+                   "hyprctl dispatch centerwindow >/dev/null 2>&1")
+        try:
+            GLib.spawn_async(["/bin/sh", "-c", cmd], flags=GLib.SpawnFlags.SEARCH_PATH)
+        except GLib.Error as exc:
+            log("re-centre failed:", exc.message)
+
+    # ---- focus: hide when another window takes over (floating mode) -------
+
+    def _on_active_changed(self, *_a) -> None:
+        if self._autohide_id:
+            GLib.source_remove(self._autohide_id)
+            self._autohide_id = 0
+        # Only a real active -> inactive change counts as "lost focus"; a compositor
+        # that never reports activation must still get a plain show / hide toggle.
+        self._lost_focus = self.get_visible() and not self.is_active()
+        if self.layer_shell or self.app.args.no_autohide or self.is_active() or not self.get_visible():
+            return
+        self._autohide_id = GLib.timeout_add(AUTOHIDE_GRACE_MS, self._autohide_fire)
+
+    def _autohide_fire(self) -> bool:
+        self._autohide_id = 0
+        if self.is_active() or not self.get_visible():
+            return GLib.SOURCE_REMOVE
+        # Never step away mid file dialog, mid move, while a file is dragged in,
+        # or in Studio (dragging an image in means clicking a file manager first).
+        if self._dialog_open or self._dnd_hover or self.panel == "studio" or \
+                time.monotonic() - self._moved_at < 1.0:
+            return GLib.SOURCE_REMOVE
+        self.app.dismiss()
+        return GLib.SOURCE_REMOVE
 
     # ---- layout ----------------------------------------------------------
 
@@ -847,14 +1156,30 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self.glass = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.glass.add_css_class("ane-glass")
         self.glass.set_size_request(GLASS_W, -1)
-        self.glass.set_margin_start(SHADOW_X)
-        self.glass.set_margin_end(SHADOW_X)
-        self.glass.set_margin_top(SHADOW_TOP)
-        self.glass.set_margin_bottom(SHADOW_BOTTOM)
+        self.glass.set_margin_start(self.pad_x)
+        self.glass.set_margin_end(self.pad_x)
+        self.glass.set_margin_top(self.pad_top)
+        self.glass.set_margin_bottom(self.pad_bottom)
         self.glass.set_valign(Gtk.Align.START)
         self.set_child(self.glass)
 
-        self.glass.append(self._build_search_row())
+        # The grab handle floats over the search row's top padding, so the
+        # compact pill keeps exactly its height.
+        head = Gtk.Overlay()
+        search_row = self._build_search_row()
+        head.set_child(search_row)
+        self._make_draggable(search_row)
+        grab_zone = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.START)
+        grab_zone.add_css_class("ane-grab-zone")
+        grab_zone.set_size_request(120, 14)
+        grab = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.START, hexpand=True)
+        grab.add_css_class("ane-grab")
+        grab.set_size_request(36, 4)
+        grab_zone.append(grab)
+        grab_zone.set_visible(not self.layer_shell)
+        self._make_draggable(grab_zone, handle=True)
+        head.add_overlay(grab_zone)
+        self.glass.append(head)
 
         self.strip_rev = self._revealer(self._build_strip())
         self.glass.append(self.strip_rev)
@@ -921,14 +1246,39 @@ class SpotlightWindow(Gtk.ApplicationWindow):
     # ---- quick strip (empty-query landing) --------------------------------
 
     def _build_strip(self) -> Gtk.Widget:
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        outer.add_css_class("ane-landing")
+
+        # Row 1: quick actions (the Omarchy SUPER+SPACE essentials) + voice isolation.
+        quick = Gtk.Box(spacing=5)
+        quick.add_css_class("ane-quick-row")
+        self.dictate_pill = None
+        for qid, name, icon, kind, cmd in QUICK_ACTIONS:
+            if kind == "dictate":
+                btn = button(name, icon, css=("ane-pill", "quick"),
+                             cb=lambda: self.run_service_action("whisper_toggle"))
+                self.dictate_pill = btn
+            elif kind == "studio":
+                btn = button(name, icon, css=("ane-pill", "quick", "ane"), cb=lambda: self.set_panel("studio"))
+            else:
+                btn = button(name, icon, css=("ane-pill", "quick"),
+                             cb=lambda i=qid, n=name, c=cmd: self.run_command(i, n, c))
+            quick.append(btn)
+        quick.append(Gtk.Box(hexpand=True))
+        self.voice_pill = button("Voice Iso", ("audio-input-microphone-symbolic",),
+                                 css=("ane-pill",), toggle=True)
+        self.voice_pill.connect("toggled", self._on_voice_toggled)
+        quick.append(self.voice_pill)
+        outer.append(quick)
+
+        # Row 2: index status + clickable category counts.
         strip = Gtk.Box(spacing=8)
         strip.add_css_class("ane-strip")
-
         self.strip_dot = dot("off")
         strip.append(self.strip_dot)
         self.strip_label = label("Connecting to ANE…", ("ane-strip-label",),
                                  ellipsize=Pango.EllipsizeMode.END, hexpand=True)
-        self.strip_label.set_max_width_chars(28)
+        self.strip_label.set_max_width_chars(26)
         strip.append(self.strip_label)
         self.strip_progress = Gtk.ProgressBar(valign=Gtk.Align.CENTER)
         self.strip_progress.add_css_class("ane-progress")
@@ -937,24 +1287,24 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         strip.append(self.strip_progress)
 
         chips = Gtk.Box(spacing=4)
-        for key, name, icon in CATEGORIES[1:]:
-            chips.append(button(name, icon, css=("ane-chip",), cb=lambda k=key: self.browse_category(k)))
+        for key, name, _icon in CATEGORIES[1:]:
+            chip = Gtk.Button()
+            chip.set_focus_on_click(False)
+            chip.add_css_class("ane-chip")
+            inner = Gtk.Box(spacing=5)
+            inner.append(Gtk.Label(label=name))
+            count = label("", ("ane-chip-count",))
+            count.set_visible(False)
+            inner.append(count)
+            chip.set_child(inner)
+            chip.connect("clicked", lambda _b, k=key: self.browse_category(k))
+            self._count_chips[key] = count
+            chips.append(chip)
         strip.append(chips)
+        outer.append(strip)
 
-        sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
-        sep.add_css_class("ane-sep")
-        sep.set_margin_top(6)
-        sep.set_margin_bottom(6)
-        strip.append(sep)
-
-        self.voice_pill = button("Voice Iso", ("audio-input-microphone-symbolic",),
-                                 css=("ane-pill",), toggle=True)
-        self.voice_pill.connect("toggled", self._on_voice_toggled)
-        strip.append(self.voice_pill)
-        self.dictate_pill = button("Dictate", ("input-keyboard-symbolic", "audio-input-microphone-symbolic"),
-                                   css=("ane-pill",), cb=lambda: self.run_service_action("whisper_toggle"))
-        strip.append(self.dictate_pill)
-        return strip
+        self._make_draggable(outer)
+        return outer
 
     # ---- results + preview ----------------------------------------------
 
@@ -976,6 +1326,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             filters.append(btn)
         self.count_label = label("", ("ane-count-label",), xalign=1.0, hexpand=True)
         filters.append(self.count_label)
+        self._make_draggable(filters)
         outer.append(filters)
 
         sep = Gtk.Separator()
@@ -1032,6 +1383,8 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self.preview_stack.add_named(self._scrolled(self._build_preview_media()), "media")
         self.preview_stack.add_named(self._scrolled(self._build_preview_doc()), "doc")
         self.preview_stack.add_named(self._scrolled(self._build_preview_app()), "app")
+        self.preview_stack.add_named(self._build_preview_calc(), "calc")
+        self.preview_stack.add_named(self._scrolled(self._build_preview_action()), "action")
         split.append(self.preview_stack)
         return outer
 
@@ -1062,9 +1415,9 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         box.append(img)
         box.append(label("Quick Look", ("ane-empty-title",), xalign=0.5))
         grid = Gtk.Grid(column_spacing=10, row_spacing=7, halign=Gtk.Align.CENTER)
-        hints = (("↑ ↓", "Navigate"), ("⏎", "Open / launch"), ("Ctrl ⏎", "Reveal in folder"),
-                 ("Ctrl C", "Copy path"), ("Tab", "Next category"), ("Ctrl ,", "ANE Studio"),
-                 ("Esc", "Clear / close"))
+        hints = (("↑ ↓", "Navigate"), ("⏎", "Open · run · copy"), ("Ctrl ⏎", "Reveal in folder"),
+                 ("Ctrl C", "Copy path / result"), ("Tab", "Next category"), ("Alt 1–7", "Jump to category"),
+                 ("Ctrl ,", "ANE Studio"), ("Ctrl 0", "Re-centre window"), ("Esc", "Clear / close"))
         for i, (keys, what) in enumerate(hints):
             k = label(keys, ("ane-kbd",), xalign=0.5, halign=Gtk.Align.END)
             grid.attach(k, 0, i, 1, 1)
@@ -1085,7 +1438,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         return grid, vals
 
     def _build_preview_media(self) -> Gtk.Widget:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box.add_css_class("ane-preview")
 
         overlay = Gtk.Overlay()
@@ -1098,7 +1451,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         overlay.add_overlay(self.media_fallback)
         self.media_badge = label("VIDEO", ("ane-media-badge",), halign=Gtk.Align.START, valign=Gtk.Align.START)
         overlay.add_overlay(self.media_badge)
-        box.append(rounded_frame(overlay, "ane-media", -1, 190))
+        box.append(rounded_frame(overlay, "ane-media", -1, 162))
 
         self.media_title = label("", ("ane-preview-title",), ellipsize=Pango.EllipsizeMode.MIDDLE)
         box.append(self.media_title)
@@ -1108,16 +1461,18 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         grid, self.media_meta = self._meta_grid(("Dimensions", "Size", "Modified", "Match"))
         box.append(grid)
 
-        actions = Gtk.Box(spacing=6, homogeneous=False)
-        actions.append(button("Open", ("document-open-symbolic",), cb=lambda: self.activate_result(self._current())))
-        actions.append(button("Reveal", ("folder-open-symbolic", "folder-symbolic"),
-                              cb=lambda: self.activate_result(self._current(), reveal=True)))
+        # 2 x 2 so the capsules never widen the split view past the glass width
+        actions = Gtk.Grid(column_spacing=6, row_spacing=6, column_homogeneous=True)
+        actions.attach(button("Open", ("document-open-symbolic",),
+                              cb=lambda: self.activate_result(self._current())), 0, 0, 1, 1)
+        actions.attach(button("Reveal", ("folder-open-symbolic", "folder-symbolic"),
+                              cb=lambda: self.activate_result(self._current(), reveal=True)), 1, 0, 1, 1)
         self.upscale_btn = button("2× ANE Upscale", ("zoom-in-symbolic",), css=("ane-btn", "ane"),
                                   cb=lambda: self.run_media_action("upscale"))
         self.blur_btn = button("ANE Blur BG", ("weather-fog-symbolic", "image-x-generic-symbolic"),
                                css=("ane-btn", "ane"), cb=lambda: self.run_media_action("bg_blur"))
-        actions.append(self.upscale_btn)
-        actions.append(self.blur_btn)
+        actions.attach(self.upscale_btn, 0, 1, 1, 1)
+        actions.attach(self.blur_btn, 1, 1, 1, 1)
         box.append(actions)
 
         self.media_result = label("", ("ane-result-line",), ellipsize=Pango.EllipsizeMode.MIDDLE)
@@ -1179,6 +1534,88 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         box.append(launch)
         return box
 
+    @staticmethod
+    def _enter_button(text, icon, cb, css=("ane-btn", "accent", "ane-hero-btn")) -> Gtk.Button:
+        """Accent pill with an inline ⏎ key cap: "Copy Result ⏎"."""
+        btn = Gtk.Button()
+        btn.set_focus_on_click(False)
+        for c in css:
+            btn.add_css_class(c)
+        box = Gtk.Box(spacing=7, halign=Gtk.Align.CENTER)
+        box.append(Gtk.Image(icon_name=pick_icon(icon)))
+        lab = Gtk.Label(label=text)
+        box.append(lab)
+        box.append(label("⏎", ("ane-btn-kbd",), xalign=0.5, valign=Gtk.Align.CENTER))
+        btn.set_child(box)
+        btn._ane_label = lab
+        btn.connect("clicked", lambda *_: cb())
+        return btn
+
+    def _build_preview_calc(self) -> Gtk.Widget:
+        """Calculator hero card: expression, huge tabular result, Copy Result."""
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER, vexpand=True)
+        outer.add_css_class("ane-preview")
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card.add_css_class("ane-calc-card")
+        head = Gtk.Box(spacing=7)
+        icon = Gtk.Image(icon_name=pick_icon(CATEGORY_ICON["calc"]))
+        icon.add_css_class("ane-card-icon")
+        head.append(icon)
+        self.calc_kind = label("Calculator", ("ane-meta-key",), hexpand=True)
+        head.append(self.calc_kind)
+        card.append(head)
+        self.calc_expr = label("", ("ane-calc-expr", "tnum"), xalign=1.0, wrap=True, lines=2,
+                               ellipsize=Pango.EllipsizeMode.START)
+        self.calc_expr.set_margin_top(14)
+        card.append(self.calc_expr)
+        self.calc_value = label("", ("ane-calc-value", "tnum"), xalign=1.0, ellipsize=Pango.EllipsizeMode.START)
+        card.append(self.calc_value)
+        self.calc_note = label("", ("ane-preview-sub",), xalign=1.0, ellipsize=Pango.EllipsizeMode.END)
+        card.append(self.calc_note)
+        outer.append(card)
+        self.calc_btn = self._enter_button("Copy Result", ("edit-copy-symbolic",),
+                                           lambda: self.activate_result(self._current()))
+        self.calc_btn.set_halign(Gtk.Align.CENTER)
+        self.calc_btn.set_margin_top(16)
+        outer.append(self.calc_btn)
+        return outer
+
+    def _build_preview_action(self) -> Gtk.Widget:
+        """Omarchy actions (commands) and web results."""
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, valign=Gtk.Align.CENTER, vexpand=True)
+        box.add_css_class("ane-preview")
+        tile = Gtk.Box(halign=Gtk.Align.CENTER)
+        tile.add_css_class("ane-action-tile")
+        self.action_icon = Gtk.Image(pixel_size=34, hexpand=True, vexpand=True)
+        tile.append(self.action_icon)
+        box.append(tile)
+        self.action_crumb = label("", ("ane-meta-key",), xalign=0.5, ellipsize=Pango.EllipsizeMode.END)
+        self.action_crumb.set_margin_top(4)
+        box.append(self.action_crumb)
+        self.action_title = label("", ("ane-app-title",), xalign=0.5, wrap=True, lines=2,
+                                  justify=Gtk.Justification.CENTER, ellipsize=Pango.EllipsizeMode.END)
+        box.append(self.action_title)
+        self.action_desc = label("", ("ane-preview-sub",), xalign=0.5, wrap=True, lines=3,
+                                 justify=Gtk.Justification.CENTER, ellipsize=Pango.EllipsizeMode.END)
+        box.append(self.action_desc)
+        self.action_keys = Gtk.Box(spacing=4, halign=Gtk.Align.CENTER)
+        box.append(self.action_keys)
+        url_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                        vscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.action_url = label("", wrap=True, lines=3, ellipsize=Pango.EllipsizeMode.END)
+        url_scroll.set_child(self.action_url)
+        self.action_url_frame = rounded_frame(url_scroll, "ane-snippet")
+        box.append(self.action_url_frame)
+        btns = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
+        btns.set_margin_top(6)
+        self.action_btn = self._enter_button("Run Action", ("media-playback-start-symbolic",),
+                                             lambda: self.activate_result(self._current()))
+        btns.append(self.action_btn)
+        self.action_copy = button("Copy URL", ("edit-copy-symbolic",), cb=self.copy_path)
+        btns.append(self.action_copy)
+        box.append(btns)
+        return box
+
     # ---- ANE Studio -------------------------------------------------------
 
     def _card(self, title, icon, subtitle="") -> tuple[Gtk.Box, Gtk.Box, Gtk.Box, Gtk.Label]:
@@ -1211,6 +1648,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         header.append(self.studio_backend)
         header.append(label("Esc", ("ane-kbd",)))
         header.append(label("back to search", ("ane-card-sub",)))
+        self._make_draggable(header)
         root.append(header)
 
         # Clipstral
@@ -1323,8 +1761,8 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         target = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
         target.set_gtypes([Gdk.FileList, Gio.File, GObject.TYPE_STRING])
         target.connect("drop", self._on_drop)
-        target.connect("enter", lambda *_: (self.dropzone.add_css_class("hover"), Gdk.DragAction.COPY)[1])
-        target.connect("leave", lambda *_: self.dropzone.remove_css_class("hover"))
+        target.connect("enter", self._on_drop_enter)
+        target.connect("leave", self._on_drop_leave)
         card.add_controller(target)
 
         ba = Gtk.Box(spacing=8, hexpand=True)
@@ -1364,6 +1802,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
     def _build_toast(self) -> Gtk.Widget:
         self.toast_box = Gtk.Box(spacing=8)
         self.toast_box.add_css_class("ane-toast")
+        self._make_draggable(self.toast_box)
         self.toast_icon = Gtk.Image()
         self.toast_box.append(self.toast_icon)
         self.toast_label = label("", hexpand=True, ellipsize=Pango.EllipsizeMode.END)
@@ -1495,7 +1934,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self.list_spinner.stop()
         if err is None and resp.get("ok"):
             results = [Result.from_json(r) for r in resp.get("results") or [] if isinstance(r, dict)]
-            ms = resp.get("query_ms")
+            ms = resp.get("ane_ms", resp.get("query_ms"))
             ms = float(ms) if isinstance(ms, (int, float)) else resp.get("_rtt_ms", 0.0)
             self._set_badge(ms, local=False)
             self.banner.set_visible(False)
@@ -1504,7 +1943,9 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
         # Daemon down / warming / errored: local app search keeps the launcher useful.
         t0 = time.monotonic()
-        results = self.app.local_apps.search(query, SEARCH_LIMIT) if category in ("all", "apps") else []
+        results = local_instant(query) if category == "all" else []
+        if category in ("all", "apps"):
+            results += self.app.local_apps.search(query, SEARCH_LIMIT)
         self._set_badge((time.monotonic() - t0) * 1000.0, local=True)
         if isinstance(err, DaemonUnavailable) or err is None:
             if not self.app.socket_exists():
@@ -1544,8 +1985,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             self.listbox.select_row(first)
             self.scroller.get_vadjustment().set_value(0)
         else:
-            what = CATEGORY_KEYS.index(category)
-            cat_name = CATEGORIES[what][1].lower() if category != "all" else "anything"
+            cat_name = CATEGORY_NAME.get(category, "items").lower() if category != "all" else "anything"
             if query:
                 self.list_empty_title.set_text(f"No {cat_name if category != 'all' else 'results'} for “{query}”")
                 self.list_empty_hint.set_text("Try another word, or Tab to change the category.")
@@ -1599,7 +2039,11 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             self.preview_stack.set_visible_child_name("none")
             return
         r = row.result
-        if r.category == "apps":
+        if r.category == "calc":
+            self._preview_calc(r)
+        elif r.category in ("commands", "web"):
+            self._preview_action(r)
+        elif r.category == "apps":
             self._preview_app(r)
         elif r.category in ("images", "videos"):
             self._preview_media(r)
@@ -1673,6 +2117,61 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self.doc_meta["Match"].set_text(f"{round(r.score * 100)}%" if r.score else "—")
         self.doc_meta["Type"].set_text(Gio.content_type_get_description(mime) if mime else "—")
 
+    def _preview_calc(self, r: Result) -> None:
+        self.preview_stack.set_visible_child_name("calc")
+        expr = r.expression or r.subtitle
+        self.calc_expr.set_text(expr)
+        self.calc_expr.set_visible(bool(expr))
+        self.calc_value.set_text(r.title)
+        value = r.title
+        n = len(value)
+        for c in ("long", "xlong"):
+            self.calc_value.remove_css_class(c)
+        if n > 16:
+            self.calc_value.add_css_class("xlong")
+        elif n > 10:
+            self.calc_value.add_css_class("long")
+        unit = any(w in expr.lower() for w in (" to ", " in ", "→"))
+        self.calc_kind.set_text((r.match_reason or ("Conversion" if unit else "Calculator")).upper())
+        note = r.snippet if r.snippet and r.snippet.strip() not in (r.title, r.copy_text) else ""
+        self.calc_note.set_text(note)
+        self.calc_note.set_visible(bool(note))
+
+    def _preview_action(self, r: Result) -> None:
+        self.preview_stack.set_visible_child_name("action")
+        web = r.category == "web"
+        names = ((r.icon,) if r.icon and not r.icon.startswith("/") else ()) + CATEGORY_ICON[r.category]
+        if r.icon.startswith("/") and os.path.isfile(r.icon):
+            self.action_icon.set_from_file(r.icon)
+        else:
+            self.action_icon.set_from_icon_name(pick_icon(names))
+        crumb = r.match_reason if web else (r.subtitle or "Omarchy · Action")
+        self.action_crumb.set_text(crumb.upper() if crumb else ("WEB" if web else "ACTION"))
+        self.action_title.set_text(r.title)
+        desc = r.snippet if web else (r.snippet if r.snippet != r.subtitle else "")
+        if web and not desc:
+            desc = r.subtitle if r.subtitle != r.url else ""
+        self.action_desc.set_text(desc)
+        self.action_desc.set_visible(bool(desc))
+        child = self.action_keys.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.action_keys.remove(child)
+            child = nxt
+        keys = [k.strip() for k in re.split(r"\s*\+\s*", r.shortcut) if k.strip()] if r.shortcut else []
+        for i, k in enumerate(keys):
+            if i:
+                self.action_keys.append(label("+", ("ane-empty-hint",), valign=Gtk.Align.CENTER))
+            self.action_keys.append(label(k, ("ane-kbd",), xalign=0.5))
+        self.action_keys.set_visible(bool(keys))
+        cmd = _FIELD_CODE_RE.sub("", r.exec).strip() if not web else ""
+        if cmd and cmd in desc:
+            cmd = ""  # the description already names the command
+        self.action_url.set_text(r.url or cmd)
+        self.action_url_frame.set_visible(bool(r.url or cmd))
+        self.action_btn._ane_label.set_text("Open in Browser" if web else "Run Action")
+        self.action_copy.set_visible(web and bool(r.url))
+
     def _preview_app(self, r: Result) -> None:
         self.preview_stack.set_visible_child_name("app")
         if r.icon.startswith("/") and os.path.isfile(r.icon):
@@ -1703,16 +2202,52 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             r = self.results[0] if self.results else None
         if r is None:
             return
+        if r.category == "calc":
+            self.copy_result(r)  # Spotlight stays open and confirms with a toast
+            return
+        if reveal and not r.is_file:
+            reveal = False
         self.app.open_result(r, reveal)
         self.app.dismiss()
+
+    def _set_clipboard(self, text: str) -> None:
+        display = Gdk.Display.get_default()
+        clip = display.get_clipboard() if display is not None else self.get_clipboard()
+        clip.set_content(Gdk.ContentProvider.new_for_value(text))
+
+    def copy_result(self, r: Result) -> None:
+        """Copy a calc result through the daemon (outlives this window), else via GDK."""
+        text = r.copy_value()
+        if not text:
+            return
+        shown = r.title or text
+
+        def done(resp, err):
+            if err is not None or not resp.get("ok"):
+                self._set_clipboard(text)
+            self.toast(f"Copied {shown}", "ok")
+
+        if self.daemon_up:
+            self.app.ipc({"op": "action", "action": "copy_text", "text": text}, done, timeout=1.5)
+        else:
+            self._set_clipboard(text)
+            self.toast(f"Copied {shown}", "ok")
 
     def copy_path(self) -> None:
         r = self._current()
         if r is None:
             return
-        text = r.path or r.exec or r.title
-        self.get_clipboard().set_content(Gdk.ContentProvider.new_for_value(text))
+        if r.category == "calc":
+            self.copy_result(r)
+            return
+        text = r.url or r.path or r.exec or r.title
+        self._set_clipboard(text)
         self.toast(f"Copied {short_path(text)}", "ok")
+
+    def run_command(self, cid: str, title: str, cmd: str) -> None:
+        """Quick-action pill: an Omarchy action through the daemon (frecency), local exec fallback."""
+        self.app.open_result(Result(id=cid, title=title, category="commands", exec=cmd), False)
+        self.app.dismiss()
 
     def run_media_action(self, action: str) -> None:
         r = self._current()
@@ -1795,7 +2330,17 @@ class SpotlightWindow(Gtk.ApplicationWindow):
     def _set_tool_mode(self, mode: str) -> None:
         self.tool_mode = mode
 
+    def _on_drop_enter(self, *_a):
+        self._dnd_hover = True
+        self.dropzone.add_css_class("hover")
+        return Gdk.DragAction.COPY
+
+    def _on_drop_leave(self, *_a) -> None:
+        self._dnd_hover = False
+        self.dropzone.remove_css_class("hover")
+
     def _on_drop(self, _target, value, _x, _y) -> bool:
+        self._dnd_hover = False
         self.dropzone.remove_css_class("hover")
         path = None
         if isinstance(value, Gdk.FileList):
@@ -1971,6 +2516,10 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             self.strip_label.set_text("Clipstral warming up…")
         self.strip_progress.set_visible(indexing)
         self.strip_progress.set_fraction(max(0.0, min(1.0, progress)))
+        for key, lab in self._count_chips.items():
+            v = idx.get(key)
+            lab.set_text(_compact_count(v) if isinstance(v, int) else "")
+            lab.set_visible(isinstance(v, int))
 
         # studio
         backend = clip.get("backend") or "H16 ANE"
@@ -2014,6 +2563,8 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self.strip_label.set_text("ANE daemon starting…" if present
                                   else "ANE daemon offline · local apps only")
         self.strip_progress.set_visible(False)
+        for lab in self._count_chips.values():
+            lab.set_visible(False)
         if present:
             self.studio_backend.set_text(f"daemon not ready ({why})")
         else:
@@ -2076,6 +2627,9 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         if ctrl and k == Gdk.KEY_comma:
             self.set_panel("spotlight" if self.panel == "studio" else "studio")
             return True
+        if ctrl and keyval in (Gdk.KEY_0, Gdk.KEY_KP_0, Gdk.KEY_KP_Insert):
+            self.recenter()
+            return True
         if self.panel == "studio":
             return False
 
@@ -2101,10 +2655,10 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         if keyval == Gdk.KEY_Tab:
             self.cycle_category(1)
             return True
-        if ctrl and k == Gdk.KEY_c and not self.entry.get_selection_bounds():
+        if ctrl and k == Gdk.KEY_c and not self.entry.get_selection_bounds() and self.browse:
             self.copy_path()
             return True
-        if alt and Gdk.KEY_1 <= keyval <= Gdk.KEY_6:
+        if alt and Gdk.KEY_1 <= keyval < Gdk.KEY_1 + len(CATEGORY_KEYS):
             self.set_category(CATEGORY_KEYS[keyval - Gdk.KEY_1])
             return True
         if not self.entry.has_focus() and not ctrl and not alt and Gdk.keyval_to_unicode(keyval):
@@ -2148,6 +2702,11 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self.banner.set_visible(False)
         self.preview_stack.set_visible_child_name("none")
         self.toast_rev.set_reveal_child(False)
+        self._dnd_hover = False
+        self._lost_focus = False
+        if self._autohide_id:
+            GLib.source_remove(self._autohide_id)
+            self._autohide_id = 0
         self._sync_layout(animate=False)
 
     def play_appear(self) -> None:
@@ -2179,7 +2738,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--category", choices=CATEGORY_KEYS, help="open browsing this category")
     p.add_argument("--query", help="pre-fill the search field")
     p.add_argument("--compact", action="store_true", help="hide the ANE quick strip under the empty search")
-    p.add_argument("--no-layer-shell", action="store_true", help="use a plain floating window")
+    p.add_argument("--layer-shell", action="store_true",
+                   help="pin the HUD as an overlay layer surface (not draggable; default is a floating window)")
+    p.add_argument("--no-layer-shell", action="store_true", help=argparse.SUPPRESS)  # old default, now a no-op
+    p.add_argument("--no-autohide", action="store_true",
+                   help="floating window: stay open when another window is focused")
     p.add_argument("--socket", help="daemon socket (default $XDG_RUNTIME_DIR/ane-spotlight.sock)")
     return p
 
@@ -2230,10 +2793,10 @@ class AneSpotlightApp(_AppBase):
             act.connect("activate", cb)
             self.add_action(act)
 
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, self._on_signal, "toggle")
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR2, self._on_signal, "studio")
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_signal, "quit")
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_signal, "quit")
+        unix_signal_add(signal.SIGUSR1, self._on_signal, "toggle")
+        unix_signal_add(signal.SIGUSR2, self._on_signal, "studio")
+        unix_signal_add(signal.SIGTERM, self._on_signal, "quit")
+        unix_signal_add(signal.SIGINT, self._on_signal, "quit")
         self._write_pidfile()
 
         self.window = SpotlightWindow(self)
@@ -2377,7 +2940,11 @@ class AneSpotlightApp(_AppBase):
                 # never after a timeout (it may already have launched it).
                 if isinstance(err, DaemonUnavailable) or (err is None and not resp.get("ok")):
                     self._local_open(r, reveal)
-            self.ipc({"op": "action", "action": action, "path": r.path, "exec": r.exec}, done, timeout=4)
+            payload = {"op": "action", "action": action, "id": r.id, "path": r.path, "exec": r.exec,
+                       "category": r.category}
+            if r.url:
+                payload["url"] = r.url
+            self.ipc(payload, done, timeout=4)
         else:
             self._local_open(r, reveal)
 
@@ -2391,12 +2958,19 @@ class AneSpotlightApp(_AppBase):
             if reveal:
                 self._reveal(r.path)
                 return
+            if r.category == "web" and r.url:
+                Gio.AppInfo.launch_default_for_uri(r.url, ctx)
+                return
+            if r.category == "commands" and r.exec:
+                cmd = _FIELD_CODE_RE.sub("", r.exec).strip()
+                Gio.AppInfo.create_from_commandline(cmd, r.title or None, Gio.AppInfoCreateFlags.NONE).launch([], ctx)
+                return
             if r.category == "apps":
                 info = None
                 if r.id.endswith(".desktop"):
-                    info = Gio.DesktopAppInfo.new(r.id)
+                    info = DesktopAppInfo.new(r.id)
                 if info is None and r.path.endswith(".desktop") and os.path.isfile(r.path):
-                    info = Gio.DesktopAppInfo.new_from_filename(r.path)
+                    info = DesktopAppInfo.new_from_filename(r.path)
                 if info is None and r.exec:
                     cmd = _FIELD_CODE_RE.sub("", r.exec).strip()
                     info = Gio.AppInfo.create_from_commandline(cmd, r.title, Gio.AppInfoCreateFlags.NONE)
@@ -2488,6 +3062,19 @@ class AneSpotlightApp(_AppBase):
         if win.get_visible():
             if panel and panel != win.panel:
                 win.set_panel(panel)
+                win.present()
+            elif not win.layer_shell and win._lost_focus and not win.is_active() and not win._dialog_open:
+                win._lost_focus = False
+                win.present()  # visible behind another window (Studio, --no-autohide): bring it back
+                if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and GLib.find_program_in_path("hyprctl"):
+                    try:
+                        GLib.spawn_async(
+                            ["hyprctl", "dispatch", "focuswindow", f"class:^{re.escape(APP_ID)}$"],
+                            flags=GLib.SpawnFlags.SEARCH_PATH,
+                        )
+                    except GLib.Error:
+                        pass
+                win.entry.grab_focus()
             else:
                 self.dismiss()
         else:
@@ -2497,7 +3084,9 @@ class AneSpotlightApp(_AppBase):
 def main(argv: list[str]) -> int:
     # Parse locally first so --help and bad flags never reach a running instance.
     args = build_parser().parse_args(argv[1:])
-    args.no_layer_shell = args.no_layer_shell or LayerShell is None
+    if args.layer_shell and LayerShell is None:
+        log("gtk4-layer-shell unavailable; using a floating window")
+    args.layer_shell = (args.layer_shell or _want_layer_shell()) and LayerShell is not None
     app = AneSpotlightApp(args)
     return app.run(argv)
 

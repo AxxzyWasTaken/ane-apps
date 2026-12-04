@@ -10,13 +10,16 @@
 
 @define-color ane_bg {{ background }};
 @define-color ane_fg {{ foreground }};
-@define-color ane_muted {{ muted }};
+/* muted pulled 40 % toward the foreground: stays legible on translucent glass */
+@define-color ane_muted mix({{ muted }}, {{ foreground }}, 0.4);
 @define-color ane_accent {{ accent }};
 @define-color ane_green {{ green }};
 @define-color ane_yellow {{ yellow }};
 @define-color ane_red {{ red }};
 
 @define-color ane_hairline alpha({{ foreground }}, 0.11);
+/* Liquid Glass specular rim: white light on glass edges, pills and selection. */
+@define-color ane_rim #ffffff;
 @define-color ane_highlight alpha({{ foreground }}, 0.07);
 @define-color ane_surface alpha({{ foreground }}, 0.045);
 @define-color ane_surface_hover alpha({{ foreground }}, 0.08);
