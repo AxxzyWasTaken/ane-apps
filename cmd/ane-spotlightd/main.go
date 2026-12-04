@@ -1198,7 +1198,7 @@ func iconNameForOmarchy(id string) string {
 	}
 	switch prefix {
 	case "appearance":
-		return "preferences-desktop-theme-symbolic"
+		return "applications-graphics-symbolic"
 	case "setup":
 		return "preferences-system-symbolic"
 	case "trigger":

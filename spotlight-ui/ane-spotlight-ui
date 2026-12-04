@@ -737,6 +737,38 @@ def short_path(p: str) -> str:
     return "~" + p[len(home):] if p.startswith(home + "/") else p
 
 
+def ensure_icon_theme() -> None:
+    """Ensure Flatpak icon dirs are searched and fall back if the configured icon theme is missing."""
+    display = Gdk.Display.get_default()
+    if display is None:
+        return
+    theme = Gtk.IconTheme.get_for_display(display)
+    existing = set(theme.get_search_path() or ())
+    extra_dirs = (
+        "/var/lib/flatpak/exports/share/icons",
+        str(HOME / ".local/share/flatpak/exports/share/icons"),
+        "/var/lib/aurora-flatpak-gl/exports/share/icons",
+        str(HOME / ".local/share/icons"),
+    )
+    for d in extra_dirs:
+        if d not in existing and os.path.isdir(d):
+            theme.add_search_path(d)
+    # If the user's configured GTK icon theme does not exist on disk (e.g. a theme variant
+    # name without a matching /usr/share/icons/<name> directory), GTK falls back to bare
+    # hicolor and renders missing-image placeholders for symbolic icons.
+    if theme.has_icon("preferences-system-symbolic") and theme.has_icon("audio-speakers-symbolic"):
+        return
+    settings = Gtk.Settings.get_default()
+    if settings is None:
+        return
+    icon_roots = [Path(p) for p in (theme.get_search_path() or ()) if p]
+    for cand in ("Papirus-Dark", "Papirus", "Yaru-dark", "Adwaita", "Yaru", "breeze-dark", "breeze"):
+        if any((r / cand / "index.theme").is_file() for r in icon_roots):
+            settings.set_property("gtk-icon-theme-name", cand)
+            if theme.has_icon("preferences-system-symbolic"):
+                break
+
+
 def pick_icon(names) -> str:
     if isinstance(names, str):
         names = (names,)
@@ -748,6 +780,30 @@ def pick_icon(names) -> str:
         if name and theme.has_icon(name):
             return name
     return names[-1] if names else "image-missing"
+
+
+def set_image_icon(img: Gtk.Image, icon_str: str, fallbacks: tuple[str, ...]) -> None:
+    """Set an icon on a Gtk.Image, verifying it exists in the active theme before using it."""
+    if icon_str and icon_str.startswith("/") and os.path.isfile(icon_str):
+        img.set_from_file(icon_str)
+        return
+    display = Gdk.Display.get_default()
+    theme = Gtk.IconTheme.get_for_display(display) if display is not None else None
+    if icon_str and theme is not None:
+        if theme.has_icon(icon_str):
+            img.set_from_icon_name(icon_str)
+            return
+        try:
+            gicon = Gio.Icon.new_for_string(icon_str)
+            if gicon is not None and theme.has_gicon(gicon):
+                img.set_from_gicon(gicon)
+                return
+        except GLib.Error:
+            pass
+        if not icon_str.endswith("-symbolic") and theme.has_icon(icon_str + "-symbolic"):
+            img.set_from_icon_name(icon_str + "-symbolic")
+            return
+    img.set_from_icon_name(pick_icon(fallbacks))
 
 
 def label(text="", css=(), xalign=0.0, ellipsize=None, wrap=False, lines=0, **kw) -> Gtk.Label:
@@ -902,28 +958,11 @@ class ResultRow(Gtk.ListBoxRow):
         if r.category in ("commands", "web", "calc"):
             self.thumb.add_css_class(r.category)
             img = Gtk.Image(pixel_size=18)
-            if r.icon.startswith("/") and os.path.isfile(r.icon):
-                img.set_from_file(r.icon)
-            else:
-                names = ((r.icon,) if r.icon else ()) + CATEGORY_ICON[r.category]
-                img.set_from_icon_name(pick_icon(names))
+            set_image_icon(img, r.icon, CATEGORY_ICON[r.category])
         elif r.category == "apps":
             self.thumb.add_css_class("app")
             img = Gtk.Image(pixel_size=32)
-            if r.icon.startswith("/") and os.path.isfile(r.icon):
-                img.set_from_file(r.icon)
-            elif r.icon:
-                gicon = None
-                try:
-                    gicon = Gio.Icon.new_for_string(r.icon)
-                except GLib.Error:
-                    pass
-                if gicon is not None:
-                    img.set_from_gicon(gicon)
-                else:
-                    img.set_from_icon_name(pick_icon(("application-x-executable",)))
-            else:
-                img.set_from_icon_name(pick_icon(("application-x-executable", "application-x-executable-symbolic")))
+            set_image_icon(img, r.icon, ("application-x-executable", "application-x-executable-symbolic"))
         else:
             img = Gtk.Image(icon_name=pick_icon(CATEGORY_ICON.get(r.category, ("text-x-generic-symbolic",))),
                             pixel_size=18)
@@ -2255,7 +2294,9 @@ class SpotlightWindow(Gtk.ApplicationWindow):
                 gicon = Gio.content_type_get_icon(mime)
             except Exception:  # noqa: BLE001
                 gicon = None
-        if gicon is not None:
+        display = Gdk.Display.get_default()
+        theme = Gtk.IconTheme.get_for_display(display) if display is not None else None
+        if gicon is not None and (theme is None or theme.has_gicon(gicon)):
             self.doc_icon.set_from_gicon(gicon)
         else:
             self.doc_icon.set_from_icon_name(pick_icon(CATEGORY_ICON.get(r.category, ("text-x-generic-symbolic",))))
@@ -2324,20 +2365,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
     def _preview_app(self, r: Result) -> None:
         self.preview_stack.set_visible_child_name("app")
-        if r.icon.startswith("/") and os.path.isfile(r.icon):
-            self.app_icon.set_from_file(r.icon)
-        else:
-            gicon = None
-            if r.icon:
-                try:
-                    gicon = Gio.Icon.new_for_string(r.icon)
-                except GLib.Error:
-                    gicon = None
-            if gicon is not None:
-                self.app_icon.set_from_gicon(gicon)
-            else:
-                self.app_icon.set_from_icon_name(pick_icon(("application-x-executable",
-                                                            "application-x-executable-symbolic")))
+        set_image_icon(self.app_icon, r.icon, ("application-x-executable", "application-x-executable-symbolic"))
         self.app_title.set_text(r.title)
         self.app_desc.set_text(r.snippet or r.subtitle or "Application")
         self.app_exec.set_text(_FIELD_CODE_RE.sub("", r.exec).strip())
@@ -2956,6 +2984,7 @@ class AneSpotlightApp(_AppBase):
         unix_signal_add(signal.SIGINT, self._on_signal, "quit")
         self._write_pidfile()
 
+        ensure_icon_theme()
         self.window = SpotlightWindow(self)
         # Warm the caches so the first toggle is instant.
         GLib.idle_add(lambda: (self.local_apps._load(), GLib.SOURCE_REMOVE)[1])
