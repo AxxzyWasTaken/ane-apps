@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import gc
 import json
+import math
 import os
 import re
 import signal
@@ -53,18 +55,22 @@ TOP_MARGIN = 120         # layer-shell: glass top edge distance from the monitor
 TOP_FRACTION = 0.16      # floating: re-centre puts the glass top at 16 % of the monitor height
 SEARCH_H = 64            # plump idle capsule height: with border-radius 32 (Hyprland rounding = 32) the ends
                          # are exact semicircles, and the expanded card keeps the same 32 px corners
-ROW_ICON = 34            # result row icon / thumbnail box
+ROW_ICON = 36            # result row icon / thumbnail box (app icons draw at ROW_ICON - 2)
 RESULTS_MAX_H = 412      # the results list grows with its rows up to this, then scrolls
 PREVIEW_H = 396          # results body height while the on-demand Quick Look pane is open
 PREVIEW_W = 296          # Quick Look pane width (the list keeps the rest of the card)
 APPS_MAX_H = 468         # Apps grid scroller cap (glass ~530 px)
 APPS_COLS = 5
+APP_TILE_ICON = 52       # Apps grid icon size (macOS 26 Spotlight Apps)
 APPS_PAD_X = 12          # side padding of .ane-apps-content in style.css
 APP_TILE_W = (GLASS_W - 2 - 2 * APPS_PAD_X) // APPS_COLS
 APPS_FILTER_LIMIT = 30   # live-filtered Apps grid: at most 6 rows
 SUGGESTIONS = 10         # Apps grid Suggestions: one row, two with "Show More"
 STUDIO_H = 452
-DEBOUNCE_MS = 60
+MORPH_MS = 200           # glass height morph between panels (results / Apps / Studio), ease-out cubic
+DEBOUNCE_MS = 25         # the daemon answers in ~1 ms: 25 ms keeps bursts coalesced and typing instant
+IMAGE_CACHE_BYTES = 48 * 1024 * 1024   # decoded thumbnails / previews kept for instant re-display
+ROW_CACHE = 72           # result rows kept for reuse while the query is refined
 SEARCH_LIMIT = 24
 PLACEHOLDER = ""
 APPS_PLACEHOLDER = "Apps"
@@ -193,6 +199,13 @@ try:
 except (ValueError, ImportError):
     Adw = None
 
+# pycairo draws the capsule's vector glyphs; without it they fall back to theme icons.
+try:
+    gi.require_foreign("cairo")
+    import cairo  # noqa: E402
+except (ImportError, AttributeError):
+    cairo = None
+
 # PyGObject 3.52+ deprecates GLib.unix_signal_add and Gio.DesktopAppInfo in
 # favour of the GLibUnix / GioUnix namespaces; older stacks only have the former.
 try:
@@ -227,6 +240,12 @@ if LAYER_SHELL_LOADED:
 
 def log(*parts) -> None:
     print("ane-spotlight-ui:", *parts, file=sys.stderr, flush=True)
+
+
+try:  # glibc malloc_trim(): returns freed heap to the kernel while the resident HUD is hidden
+    _LIBC = ctypes.CDLL("libc.so.6")
+except OSError:
+    _LIBC = None
 
 
 # ---------------------------------------------------------------------------
@@ -274,44 +293,65 @@ def find_style_css() -> Path | None:
 FALLBACK_CSS = """
 @define-color ane_bg #15161b; @define-color ane_fg #f2f3f7; @define-color ane_muted #a3a8b6;
 @define-color ane_accent #5ea8ff; @define-color ane_green #4ade80; @define-color ane_yellow #facc15;
-@define-color ane_red #f87171; @define-color ane_hairline rgba(255,255,255,0.12);
+@define-color ane_red #f87171; @define-color ane_hairline rgba(255,255,255,0.10);
 @define-color ane_highlight rgba(255,255,255,0.07); @define-color ane_surface rgba(255,255,255,0.06);
 @define-color ane_surface_hover rgba(255,255,255,0.10); @define-color ane_shadow rgba(0,0,0,0.42);
-@define-color ane_well rgba(0,0,0,0.22); @define-color ane_rim #ffffff;
-@define-color ane_text_shadow rgba(0,0,0,0.28);
+@define-color ane_well rgba(0,0,0,0.20); @define-color ane_rim #ffffff;
+@define-color ane_text_shadow rgba(0,0,0,0.24); @define-color ane_tint alpha(@ane_bg, 0.60);
+@define-color ane_sel alpha(@ane_rim, 0.13); @define-color ane_divider alpha(@ane_fg, 0.10);
 window.ane-window { background: none; background-color: transparent; }
-.ane-glass { background-color: alpha(@ane_bg, 0.62); border: 1px solid alpha(@ane_rim, 0.26);
-  border-radius: 32px; color: @ane_fg; box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.30); }
+.ane-glass { background-color: @ane_tint; border: 1px solid alpha(@ane_rim, 0.24);
+  border-radius: 32px; color: @ane_fg; box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.26); }
+.ane-glyph { color: @ane_fg; opacity: 0.6; }
 text.ane-search-entry { font-size: 22px; background: none; }
 .dim, .ane-row-sub, .ane-card-sub, .ane-section-title { color: @ane_muted; }
+separator.ane-sep { background-color: @ane_divider; min-height: 1px; min-width: 1px; }
 list.ane-results { background: none; }
-list.ane-results > row:selected { background-color: alpha(@ane_rim, 0.15); border-radius: 14px; }
-button.ane-app-tile.selected { background-color: alpha(@ane_rim, 0.16); border-radius: 18px; }
+list.ane-results > row:selected { background-color: @ane_sel; border-radius: 16px; }
+button.ane-app-tile.selected { background-color: @ane_sel; border-radius: 16px; }
 .ane-card { background-color: @ane_surface; border-radius: 18px; padding: 12px; }
 """
 
 
-# Light Omarchy themes: keep the glass airy, swap the dark text shadow for a white
-# lift, and let selections be a soft grey pill (as on macOS) instead of white on white.
+# Light Omarchy themes (colors.toml `mode = "light"`): the denser ~70 % tint, a white
+# text lift instead of the dark one, white frosted pills, and grey selections (as on
+# macOS) instead of white on white. Only material tokens and the few rules whose
+# light-glass treatment differs in kind live here; style.css does the rest.
 LIGHT_CSS = """
 /* light theme adjustments */
-@define-color ane_well alpha(@ane_fg, 0.05);
+@define-color ane_well alpha(@ane_fg, 0.045);
 @define-color ane_shadow rgba(0, 0, 0, 0.16);
 @define-color ane_highlight rgba(255, 255, 255, 0.5);
-@define-color ane_text_shadow rgba(255, 255, 255, 0.45);
-.ane-glass { background-color: alpha(@ane_bg, 0.72); }
+@define-color ane_text_shadow rgba(255, 255, 255, 0.40);
+@define-color ane_tint alpha(@ane_bg, 0.70);
+@define-color ane_fill alpha(@ane_rim, 0.48);
+@define-color ane_fill_hover alpha(@ane_rim, 0.68);
+@define-color ane_fill_on alpha(@ane_rim, 0.92);
+@define-color ane_sel alpha(@ane_fg, 0.075);
+@define-color ane_hover alpha(@ane_fg, 0.04);
+@define-color ane_spec alpha(@ane_rim, 0.80);
+@define-color ane_ring alpha(@ane_fg, 0.05);
+@define-color ane_divider alpha(@ane_fg, 0.085);
+@define-color ane_card alpha(@ane_rim, 0.34);
+/* light glass: a fine grey outline outside, white light just inside it */
+.ane-glass {
+  border-color: alpha(@ane_fg, 0.15) alpha(@ane_fg, 0.13) alpha(@ane_fg, 0.14) alpha(@ane_fg, 0.13);
+}
+window.ane-window .ane-glass {
+  box-shadow:
+    inset 0 1px 0 0 alpha(@ane_rim, 0.90),
+    inset 0 -1px 0 0 alpha(@ane_rim, 0.40),
+    inset 0 0 0 1px alpha(@ane_rim, 0.38),
+    inset 0 10px 18px -12px alpha(@ane_rim, 0.55);
+}
 list.ane-results > row.ane-row:selected,
 button.ane-app-tile.selected {
-  background-color: alpha(@ane_fg, 0.085);
-  background-image: none;
-  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.55), inset 0 0 0 1px alpha(@ane_fg, 0.04);
+  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.22), alpha(@ane_rim, 0.0) 70%);
 }
-list.ane-results > row.ane-row:hover:not(:selected),
-button.ane-app-tile:hover:not(.selected) { background-color: alpha(@ane_fg, 0.045); }
-button.ane-filter, button.ane-btn, button.ane-row-pill { background-color: alpha(@ane_rim, 0.42); }
-button.ane-filter:checked { background-color: alpha(@ane_rim, 0.78); }
-.ane-card, .ane-calc-card { background-color: alpha(@ane_rim, 0.30); }
-.ane-thumb.commands, .ane-thumb.web, .ane-thumb.calc { background-color: alpha(@ane_rim, 0.55); }
+button.ane-filter:checked { color: @ane_fg; box-shadow: inset 0 1px 0 0 @ane_rim, inset 0 0 0 1px alpha(@ane_fg, 0.06),
+  0 1px 2px alpha(@ane_shadow, 0.45); }
+.ane-thumb.commands, .ane-thumb.web, .ane-thumb.calc { background-color: alpha(@ane_rim, 0.62); }
+.ane-glass .ane-app-tile-icon { -gtk-icon-shadow: 0 1px 1px alpha(#000000, 0.10), 0 3px 7px alpha(#000000, 0.13); }
 """
 
 
@@ -842,13 +882,35 @@ def texture_from_pixbuf(pb: GdkPixbuf.Pixbuf) -> Gdk.Texture:
 
 
 class ImageLoader:
-    def __init__(self) -> None:
+    """Decodes off the main loop; keeps an LRU of textures bounded by bytes, not count
+    (a 760 px Quick Look preview is ~2.3 MB, a list thumbnail ~20 KB)."""
+
+    def __init__(self, budget: int = IMAGE_CACHE_BYTES) -> None:
         self._pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="ane-img")
         self._cache: OrderedDict = OrderedDict()
+        self._bytes = 0
+        self._budget = budget
         self._lock = threading.Lock()
 
     def shutdown(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
+
+    @staticmethod
+    def _cost(result) -> int:
+        tex = result[0]
+        return tex.get_width() * tex.get_height() * 4 if tex is not None else 0
+
+    def _evict_locked(self) -> None:
+        while self._cache and (self._bytes > self._budget or len(self._cache) > 320):
+            _k, old = self._cache.popitem(last=False)
+            self._bytes -= self._cost(old)
+
+    def trim(self, max_box: int = ROW_ICON * 2) -> None:
+        """Drop the large decodes (previews, Studio before / after) while hidden; the
+        small list thumbnails stay so the next search still paints instantly."""
+        with self._lock:
+            for key in [k for k in self._cache if k[1] > max_box]:
+                self._bytes -= self._cost(self._cache.pop(key))
 
     def load(self, path: str, box: int, callback, square=False) -> None:
         """callback(texture | None, (orig_w, orig_h) | None) on the main loop.
@@ -888,9 +950,12 @@ class ImageLoader:
                 result = (None, None)
             if result[0] is not None:
                 with self._lock:
+                    old = self._cache.pop(key, None)
+                    if old is not None:
+                        self._bytes -= self._cost(old)
                     self._cache[key] = result
-                    while len(self._cache) > 320:
-                        self._cache.popitem(last=False)
+                    self._bytes += self._cost(result)
+                    self._evict_locked()
             GLib.idle_add(_call_once, callback, *result)
 
         self._pool.submit(work)
@@ -1138,6 +1203,153 @@ def picture(fit=Gtk.ContentFit.COVER) -> Gtk.Picture:
     return pic
 
 
+def _rounded_rect(cr, x, y, w, h, r) -> None:
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    cr.close_path()
+
+
+class GlyphIcon(Gtk.DrawingArea):
+    """Crisp vector glyphs for the capsule and rows (magnifier, apps grid, list,
+    sparkles, clear, Quick Look eye), drawn with cairo in the widget's CSS colour.
+
+    They look the same whatever icon theme Omarchy ships (Yaru, Papirus, ...), stay
+    pixel-sharp at any scale, and follow the theme's foreground. Hover / idle levels
+    are CSS opacity on `.ane-glyph`, which GTK animates without redrawing the glyph.
+    """
+
+    KINDS = ("search", "apps", "list", "studio", "clear", "eye")
+
+    def __init__(self, kind: str, size: int) -> None:
+        super().__init__()
+        self.kind = kind
+        self.set_content_width(size)
+        self.set_content_height(size)
+        self.set_halign(Gtk.Align.CENTER)
+        self.set_valign(Gtk.Align.CENTER)
+        self.set_can_target(False)   # presses go to the button / drag chrome underneath
+        self.add_css_class("ane-glyph")
+        self.add_css_class(f"ane-glyph-{kind}")
+        self.set_draw_func(self._draw)
+
+    def set_kind(self, kind: str) -> None:
+        if kind != self.kind:
+            self.remove_css_class(f"ane-glyph-{self.kind}")
+            self.kind = kind
+            self.add_css_class(f"ane-glyph-{kind}")
+            self.queue_draw()
+
+    def _rgba(self):
+        get = getattr(self, "get_color", None)   # GTK 4.10+
+        return get() if get is not None else self.get_style_context().get_color()
+
+    def _draw(self, _area, cr, w, h) -> None:
+        c = self._rgba()
+        cr.set_source_rgba(c.red, c.green, c.blue, c.alpha)
+        s = float(min(w, h))
+        cr.translate((w - s) / 2.0, (h - s) / 2.0)
+        lw = max(1.45, s * 0.085)
+        cr.set_line_width(lw)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        getattr(self, "_g_" + self.kind, self._g_search)(cr, s, lw)
+
+    @staticmethod
+    def _g_search(cr, s, lw) -> None:
+        cx = cy = s * 0.42
+        r = s * 0.30
+        cr.arc(cx, cy, r, 0, 2 * math.pi)
+        cr.stroke()
+        k = math.cos(math.pi / 4)
+        cr.set_line_width(lw * 1.18)
+        cr.move_to(cx + r * k + lw * 0.35, cy + r * k + lw * 0.35)
+        cr.line_to(s * 0.875, s * 0.875)
+        cr.stroke()
+
+    @staticmethod
+    def _g_apps(cr, s, lw) -> None:
+        cr.set_line_width(lw * 0.9)
+        o, g = s * 0.10, s * 0.12
+        q = (s - 2 * o - g) / 2
+        for i in (0, 1):
+            for j in (0, 1):
+                _rounded_rect(cr, o + i * (q + g), o + j * (q + g), q, q, q * 0.3)
+                cr.stroke()
+
+    @staticmethod
+    def _g_list(cr, s, lw) -> None:
+        for k in range(3):
+            y = s * (0.24 + 0.26 * k)
+            cr.arc(s * 0.15, y, lw * 0.78, 0, 2 * math.pi)
+            cr.fill()
+            cr.move_to(s * 0.34, y)
+            cr.line_to(s * 0.88, y)
+            cr.stroke()
+
+    @staticmethod
+    def _sparkle(cr, cx, cy, r) -> None:
+        k = r * 0.16
+        cr.move_to(cx, cy - r)
+        cr.curve_to(cx + k, cy - k, cx + k, cy - k, cx + r, cy)
+        cr.curve_to(cx + k, cy + k, cx + k, cy + k, cx, cy + r)
+        cr.curve_to(cx - k, cy + k, cx - k, cy + k, cx - r, cy)
+        cr.curve_to(cx - k, cy - k, cx - k, cy - k, cx, cy - r)
+        cr.close_path()
+        cr.fill()
+
+    def _g_studio(self, cr, s, _lw) -> None:
+        self._sparkle(cr, s * 0.42, s * 0.58, s * 0.40)
+        self._sparkle(cr, s * 0.80, s * 0.20, s * 0.17)
+
+    @staticmethod
+    def _g_clear(cr, s, lw) -> None:
+        cr.arc(s / 2, s / 2, s * 0.44, 0, 2 * math.pi)
+        cr.fill()
+        cr.set_operator(cairo.OPERATOR_CLEAR)
+        cr.set_line_width(lw * 0.95)
+        a, b = s * 0.355, s * 0.645
+        cr.move_to(a, a)
+        cr.line_to(b, b)
+        cr.move_to(b, a)
+        cr.line_to(a, b)
+        cr.stroke()
+        cr.set_operator(cairo.OPERATOR_OVER)
+
+    @staticmethod
+    def _g_eye(cr, s, lw) -> None:
+        cr.set_line_width(lw * 0.95)
+        cr.move_to(s * 0.06, s * 0.5)
+        cr.curve_to(s * 0.28, s * 0.17, s * 0.72, s * 0.17, s * 0.94, s * 0.5)
+        cr.curve_to(s * 0.72, s * 0.83, s * 0.28, s * 0.83, s * 0.06, s * 0.5)
+        cr.close_path()
+        cr.stroke()
+        cr.arc(s * 0.5, s * 0.5, s * 0.14, 0, 2 * math.pi)
+        cr.fill()
+
+
+def glyph(kind: str, size: int, fallback) -> Gtk.Widget:
+    """A GlyphIcon, or (no pycairo) the closest theme icon at the same size."""
+    if cairo is not None:
+        return GlyphIcon(kind, size)
+    img = Gtk.Image(icon_name=pick_icon(fallback), pixel_size=size)
+    img.add_css_class("ane-glyph")
+    return img
+
+
+def glyph_button(kind: str, size: int, fallback, css=(), toggle=False, cb=None) -> Gtk.Button:
+    btn = Gtk.ToggleButton() if toggle else Gtk.Button()
+    btn.set_focus_on_click(False)
+    for c in css:
+        btn.add_css_class(c)
+    btn.set_child(glyph(kind, size, fallback))
+    if cb:
+        btn.connect("toggled" if toggle else "clicked", lambda *_: cb())
+    return btn
+
+
 # ---------------------------------------------------------------------------
 # Result row
 # ---------------------------------------------------------------------------
@@ -1157,6 +1369,7 @@ class ResultRow(Gtk.ListBoxRow):
         self._extras: list[Gtk.Widget] = []   # shown on the selected row only
         self._pills: list[Gtk.Widget] = []    # image ANE pills: selected row, Quick Look closed
         self._idle: list[Gtk.Widget] = []     # hidden while the pills show
+        self._ql_hidden: list[Gtk.Widget] = []  # hidden while Quick Look is open (it has the same button)
         self.add_css_class("ane-row")
         self.set_focusable(False)
         if result.category == "calc":
@@ -1164,6 +1377,11 @@ class ResultRow(Gtk.ListBoxRow):
         else:
             self._build_row()
         self.set_selected_ui(False)
+        self.sync_quicklook(win.ql_open)
+
+    def sync_quicklook(self, ql_open: bool) -> None:
+        for w in self._ql_hidden:
+            w.set_visible(not ql_open)
 
     def set_selected_ui(self, on: bool) -> None:
         pills = on and not self.win.ql_open  # the open Quick Look pane has the same buttons
@@ -1213,22 +1431,25 @@ class ResultRow(Gtk.ListBoxRow):
                 pill.connect("clicked", lambda b, a=action: self.win.run_media_action(a, b))
                 right.append(pill)
                 self._pills.append(pill)
-        ql = button(icon=QUICKLOOK_ICON, css=("ane-icon-btn", "ane-row-ql"),
-                    cb=lambda: self.win.toggle_quicklook(self))
+        ql = glyph_button("eye", 16, QUICKLOOK_ICON, css=("ane-icon-btn", "ane-row-ql"),
+                          cb=lambda: self.win.toggle_quicklook(self))
         ql.set_valign(Gtk.Align.CENTER)
         right.append(ql)
         self._extras.append(ql)
 
     def _hint(self) -> Gtk.Widget | None:
         r = self.result
+        # Ellipsizing hints keep a row's minimum width small, so the list still fits
+        # beside the open Quick Look pane with a long shortcut chip.
+        end = Pango.EllipsizeMode.END
         if r.category == "commands" and r.shortcut:
-            return label(r.shortcut, ("ane-row-kbd",), xalign=0.5, valign=Gtk.Align.CENTER)
+            return label(r.shortcut, ("ane-row-kbd",), xalign=0.5, valign=Gtk.Align.CENTER, ellipsize=end)
         if r.category == "web":
             return label("Open", ("ane-row-hint",), xalign=1.0, valign=Gtk.Align.CENTER)
         if r.is_file and r.mtime:
             when = human_day(r.mtime)
             if when:
-                return label(when, ("ane-row-hint", "tnum"), xalign=1.0, valign=Gtk.Align.CENTER)
+                return label(when, ("ane-row-hint", "tnum"), xalign=1.0, valign=Gtk.Align.CENTER, ellipsize=end)
         return None
 
     def _build_calc(self) -> None:
@@ -1270,6 +1491,8 @@ class ResultRow(Gtk.ListBoxRow):
         pill.set_child(inner)
         pill.connect("clicked", lambda *_: self.win.activate_result(r))
         box.append(pill)
+        # Beside the open Quick Look pane ("Copy Result ⏎") the answer gets the room instead.
+        self._ql_hidden.append(pill)
 
     def _set_icon(self) -> None:
         r = self.result
@@ -1325,6 +1548,9 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._toast_id = 0
         self._resize_tick = 0
         self._resize_until = 0.0
+        self._morph: tuple[float, float] | None = None   # (from height, start time) of a panel morph
+        self._appear_id = 0
+        self._row_cache: OrderedDict = OrderedDict()     # result signature -> ResultRow, reused on refine
         self._syncing = False
         self._resetting = False
         self.status: dict = {}
@@ -1378,6 +1604,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._install_keys()
         self.connect("close-request", self._on_close_request)
         self.connect("notify::is-active", self._on_active_changed)
+        self.connect("unmap", lambda *_: self.prepare_hide())
 
     # ---- surface ---------------------------------------------------------
 
@@ -1405,18 +1632,105 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             self._apply_layer_pos(max(8, (1728 - GLASS_W) // 2), TOP_MARGIN)
 
     def _kick_resize(self, duration=0.32) -> None:
-        """Let the surface follow the revealer / stack animations, growing and shrinking."""
+        """Let the surface follow the revealer / morph animations, growing and shrinking.
+
+        Only a mapped window gets a frame-clock tick. While hidden the layout is settled
+        once, synchronously, so nothing touches the surface size from inside a frame of a
+        window that is unmapping (or not mapped at all)."""
+        if not self.get_mapped():
+            self._fit_body()
+            self._end_morph()
+            self.set_default_size(GLASS_W + 2 * self.pad_x, 1)
+            return
         self._resize_until = max(self._resize_until, time.monotonic() + duration)
         if not self._resize_tick:
             self._resize_tick = self.add_tick_callback(self._on_resize_tick)
 
+    def _stop_resize_tick(self) -> None:
+        if self._resize_tick:
+            self.remove_tick_callback(self._resize_tick)
+            self._resize_tick = 0
+        self._resize_until = 0.0
+
     def _on_resize_tick(self, _widget, _clock) -> bool:
+        if not self.get_mapped():
+            self._resize_tick = 0
+            self._resize_until = 0.0
+            self._end_morph()
+            return GLib.SOURCE_REMOVE
         self._fit_body()
-        self.set_default_size(GLASS_W + 2 * self.pad_x, 1)
-        if time.monotonic() > self._resize_until:
+        self._step_morph()
+        self._sync_surface_size()
+        if self._morph is None and time.monotonic() > self._resize_until:
             self._resize_tick = 0
             return GLib.SOURCE_REMOVE
         return GLib.SOURCE_CONTINUE
+
+    def _sync_surface_size(self) -> None:
+        """Shrink the toplevel back onto the glass. GTK remembers a configured size as the
+        default and only grows on its own, so the default goes back to 1 px high, but only
+        when the surface is actually off: no relayout request on every frame."""
+        need = self.glass.measure(Gtk.Orientation.VERTICAL, GLASS_W)[0] + self.pad_top + self.pad_bottom
+        if self.get_height() != need:
+            self.set_default_size(GLASS_W + 2 * self.pad_x, 1)
+
+    # ---- panel height morph -------------------------------------------------
+
+    def _body_min_height(self) -> int:
+        w = self.body_clip.get_width()
+        min_w = self.body_stack.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
+        return self.body_stack.measure(Gtk.Orientation.VERTICAL, w if w >= min_w else -1)[0]
+
+    def _begin_morph(self, from_h: int) -> None:
+        """Glide the card from the old panel's height to the new one's.
+
+        The stack itself always gets its full height (GtkStack's interpolate-size would
+        allocate an incoming taller page below its minimum, which GTK 4.18+ reports as
+        "Trying to measure GtkBox ... for height of 261, but it needs at least 453"); the
+        clip around it animates instead, as a revealer does."""
+        if from_h <= 0:
+            return
+        start = from_h
+        if self._morph is not None:
+            start = self.body_clip.get_min_content_height() or from_h
+        self._morph = (float(start), time.monotonic())
+        self.body_clip.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
+        self.body_clip.set_min_content_height(int(start))
+        self._kick_resize(MORPH_MS / 1000.0 + 0.05)
+
+    def _step_morph(self) -> None:
+        if self._morph is None:
+            return
+        from_h, t0 = self._morph
+        t = (time.monotonic() - t0) / (MORPH_MS / 1000.0)
+        if t >= 1.0:
+            self._end_morph()
+            return
+        target = self._body_min_height()
+        e = 1.0 - (1.0 - t) ** 3
+        h = max(1, round(from_h + (target - from_h) * e))
+        if self.body_clip.get_min_content_height() != h:
+            self.body_clip.set_min_content_height(h)
+        adj = self.body_clip.get_vadjustment()
+        if adj.get_value():
+            adj.set_value(0)
+
+    def _end_morph(self) -> None:
+        if self._morph is None:
+            return
+        self._morph = None
+        self.body_clip.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.NEVER)
+        self.body_clip.set_min_content_height(-1)
+        self.body_clip.get_vadjustment().set_value(0)
+
+    def prepare_hide(self) -> None:
+        """Before the surface goes away: no tick callback, timer or morph may outlive it."""
+        self._stop_resize_tick()
+        self._end_morph()
+        if self._appear_id:
+            GLib.source_remove(self._appear_id)
+            self._appear_id = 0
+            self.glass.remove_css_class("appear")
 
     # ---- dragging (floating mode) ------------------------------------------
 
@@ -1843,13 +2157,23 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
         # One body under the pill: the results card, the Apps grid or ANE Studio. The
         # revealer slides it open from the idle capsule; the stack cross-fades between
-        # panels while interpolating the height, so the glass morphs as one surface.
+        # panels while the clip around it glides to the new height (_begin_morph), so
+        # the glass morphs as one surface and every page is always laid out at full size.
         self.body_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=170,
-                                    vhomogeneous=False, interpolate_size=True)
-        self.body_stack.add_named(self._build_results(), "results")
-        self.body_stack.add_named(self._build_apps(), "apps")
-        self.body_stack.add_named(self._build_studio(), "studio")
-        self.body_rev = self._revealer(self.body_stack, ms=210)
+                                    vhomogeneous=False, interpolate_size=False)
+        for build, name in ((self._build_results, "results"), (self._build_apps, "apps"),
+                            (self._build_studio, "studio")):
+            page = build()
+            page.set_name(f"ane-{name}-page")   # names GTK diagnostics instead of a bare "GtkBox"
+            self.body_stack.add_named(page, name)
+        # NEVER / NEVER: a plain bin that hugs the stack; EXTERNAL only while morphing.
+        self.body_clip = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                            vscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.body_clip.add_css_class("ane-body-clip")
+        clip_view = Gtk.Viewport(scroll_to_focus=False)
+        clip_view.set_child(self.body_stack)
+        self.body_clip.set_child(clip_view)
+        self.body_rev = self._revealer(self.body_clip, ms=210)
         self.glass.append(self.body_rev)
 
         self.toast_rev = self._revealer(self._build_toast(), Gtk.RevealerTransitionType.SLIDE_UP, 160)
@@ -1886,7 +2210,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         row.add_css_class("ane-search-row")
         row.set_size_request(-1, SEARCH_H - 2)  # + the glass's 1 px border top and bottom
 
-        self.search_icon = Gtk.Image(icon_name=pick_icon(SEARCH_ICON), valign=Gtk.Align.CENTER)
+        self.search_icon = glyph("search", 21, SEARCH_ICON)
         self.search_icon.add_css_class("ane-search-icon")
         row.append(self.search_icon)
 
@@ -1904,11 +2228,12 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         # ANE Studio; typing: clear; Apps view: back to the list.
         tail = Gtk.Box(spacing=2, valign=Gtk.Align.CENTER)
         tail.add_css_class("ane-pill-tail")
-        self.clear_btn = button(icon=("edit-clear-symbolic", "window-close-symbolic"),
-                                css=("ane-icon-btn", "ane-pill-btn", "ane-clear-btn"), cb=self.clear_query)
-        self.list_btn = button(icon=LIST_ICON, css=("ane-icon-btn", "ane-pill-btn"), cb=self.apps_to_list)
-        self.apps_btn = button(icon=APPS_ICON, css=("ane-icon-btn", "ane-pill-btn"), cb=self.toggle_apps)
-        self.chip_btn = button(icon=STUDIO_ICON, css=("ane-icon-btn", "ane-pill-btn"), toggle=True)
+        pill = ("ane-icon-btn", "ane-pill-btn")
+        self.clear_btn = glyph_button("clear", 16, ("edit-clear-symbolic", "window-close-symbolic"),
+                                      css=pill + ("ane-clear-btn",), cb=self.clear_query)
+        self.list_btn = glyph_button("list", 17, LIST_ICON, css=pill, cb=self.apps_to_list)
+        self.apps_btn = glyph_button("apps", 17, APPS_ICON, css=pill, cb=self.toggle_apps)
+        self.chip_btn = glyph_button("studio", 18, STUDIO_ICON, css=pill + ("ane-studio-btn",), toggle=True)
         self.chip_btn.connect("toggled", self._on_chip_toggled)
         for b in (self.clear_btn, self.list_btn, self.apps_btn, self.chip_btn):
             b.set_valign(Gtk.Align.CENTER)
@@ -1926,7 +2251,10 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self.chip_btn.set_visible(not has_q and not apps)
         if self._chrome_mode != apps:
             self._chrome_mode = apps
-            self.search_icon.set_from_icon_name(pick_icon(APPS_ICON if apps else SEARCH_ICON))
+            if isinstance(self.search_icon, GlyphIcon):
+                self.search_icon.set_kind("apps" if apps else "search")
+            else:
+                self.search_icon.set_from_icon_name(pick_icon(APPS_ICON if apps else SEARCH_ICON))
             self.entry.set_placeholder_text(APPS_PLACEHOLDER if apps else PLACEHOLDER)
 
     # ---- results card -----------------------------------------------------
@@ -2017,7 +2345,10 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
     @staticmethod
     def _scrolled(child) -> Gtk.ScrolledWindow:
-        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, hexpand=True)
+        # EXTERNAL: a page can never ask for more than the pane's PREVIEW_W, so the glass
+        # never has to widen past GLASS_W while the pane slides in (GTK 4.18+ warns:
+        # "Trying to measure GtkBox ... for width of 580, but it needs at least 590").
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.EXTERNAL, vexpand=True, hexpand=True)
         sw.set_child(child)
         return sw
 
@@ -2117,9 +2448,9 @@ class SpotlightWindow(Gtk.ApplicationWindow):
                               cb=lambda: self.activate_result(self._current())), 0, 0, 1, 1)
         actions.attach(button("Reveal", ("folder-open-symbolic", "folder-symbolic"),
                               cb=lambda: self.activate_result(self._current(), reveal=True)), 1, 0, 1, 1)
-        self.upscale_btn = button("2× ANE Upscale", ("zoom-in-symbolic",), css=("ane-btn", "ane"),
+        self.upscale_btn = button("2× Upscale", ("zoom-in-symbolic",), css=("ane-btn", "ane"),
                                   cb=lambda: self.run_media_action("upscale"))
-        self.blur_btn = button("ANE Blur BG", ("weather-fog-symbolic", "image-x-generic-symbolic"),
+        self.blur_btn = button("Blur BG", ("weather-fog-symbolic", "image-x-generic-symbolic"),
                                css=("ane-btn", "ane"), cb=lambda: self.run_media_action("bg_blur"))
         actions.attach(self.upscale_btn, 0, 1, 1, 1)
         actions.attach(self.blur_btn, 1, 1, 1, 1)
@@ -2158,7 +2489,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
                               cb=lambda: self.activate_result(self._current())))
         actions.append(button("Reveal", ("folder-open-symbolic", "folder-symbolic"),
                               cb=lambda: self.activate_result(self._current(), reveal=True)))
-        actions.append(button("Copy Path", ("edit-copy-symbolic",), cb=self.copy_path))
+        actions.append(button("Copy Path", cb=self.copy_path))
         box.append(actions)
         return box
 
@@ -2368,7 +2699,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         btn.add_css_class("ane-app-tile")
         btn.set_size_request(APP_TILE_W, -1)
         col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, halign=Gtk.Align.CENTER)
-        img = Gtk.Image(pixel_size=50, halign=Gtk.Align.CENTER)
+        img = Gtk.Image(pixel_size=APP_TILE_ICON, halign=Gtk.Align.CENTER)
         img.add_css_class("ane-app-tile-icon")
         set_image_icon(img, entry.icon, APP_FALLBACK_ICON)
         col.append(img)
@@ -2763,10 +3094,15 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         else:
             page = "results" if self.browse else None   # None: the idle capsule alone
         if page is not None and self.body_stack.get_visible_child_name() != page:
-            if animate and self.body_rev.get_child_revealed():
+            if animate and self.body_rev.get_child_revealed() and self.get_mapped():
+                from_h = self.body_clip.get_height()
                 self.body_stack.set_visible_child_name(page)
+                self._begin_morph(from_h)
             else:  # a collapsed body re-opens straight onto its page
+                self._end_morph()
                 self.body_stack.set_visible_child_full(page, Gtk.StackTransitionType.NONE)
+        if page is None:
+            self._end_morph()
         self._set_revealed(self.body_rev, page is not None, animate)
         for cls, on in (("expanded", page is not None), ("apps", self.panel == "apps"),
                         ("studio", self.panel == "studio")):
@@ -2973,14 +3309,49 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             self.badge.remove_css_class("local")
         self.badge.set_visible(True)
 
+    @staticmethod
+    def _row_key(r: Result) -> tuple:
+        return (r.id, r.title, r.subtitle, r.path, r.category, r.thumb, r.icon,
+                r.shortcut, r.mtime, r.copy_text, r.url)
+
     def _show_results(self, results, query, category, mode) -> None:
         self._results_query = query
+        n = len(results)
+        if n and results == self.results and self.listbox.get_row_at_index(n - 1) is not None:
+            # A refined query with the same answers (typing on through a word): keep the
+            # rows; only the top hit is re-selected, as after any new query. Nothing to
+            # rebuild or re-lay out.
+            self.list_stack.set_visible_child_name("list")
+            first = self.listbox.get_row_at_index(0)
+            if self.listbox.get_selected_row() is not first:
+                self.listbox.select_row(first)
+                self.scroller.get_vadjustment().set_value(0)
+            if self._activate_on_results is not None:
+                want_q, reveal = self._activate_on_results
+                self._activate_on_results = None
+                if want_q == query:
+                    self.activate_result(results[0], reveal=reveal)
+            self._fit_body()
+            self._kick_resize(0.05)
+            return
         self.results = results
         self._sel_row = None
         self.listbox.remove_all()
+        # Rows are reused by content: refining a query mostly reshuffles the same files and
+        # apps, so most rows (icons resolved, thumbnails decoded) come straight back.
         for r in results:
-            self.listbox.append(ResultRow(r, self))
-        n = len(results)
+            key = self._row_key(r)
+            row = self._row_cache.pop(key, None)
+            if row is None or row.get_parent() is not None:
+                row = ResultRow(r, self)
+            else:
+                row.result = r
+                row.set_selected_ui(False)
+                row.sync_quicklook(self.ql_open)
+            self._row_cache[key] = row
+            self.listbox.append(row)
+        while len(self._row_cache) > ROW_CACHE:
+            self._row_cache.popitem(last=False)
         if n:
             self.list_stack.set_visible_child_name("list")
             first = self.listbox.get_row_at_index(0)
@@ -3078,6 +3449,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             return
         self.ql_open = True
         self._preview_gen += 1
+        self._sync_rows_quicklook()
         row.set_selected_ui(True)
         self._update_preview(row)
         self.preview_rev.set_visible(True)
@@ -3092,6 +3464,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         if not self.ql_open:
             return
         self.ql_open = False
+        self._sync_rows_quicklook()
         if self._sel_row is not None:
             self._sel_row.set_selected_ui(True)
         self._set_revealed(self.preview_rev, False, animate)
@@ -3100,6 +3473,13 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self.glass.remove_css_class("quicklook")
         self._fit_body()
         self._kick_resize(0.3 if animate else 0.05)
+
+    def _sync_rows_quicklook(self) -> None:
+        row = self.listbox.get_first_child()
+        while row is not None:
+            if isinstance(row, ResultRow):
+                row.sync_quicklook(self.ql_open)
+            row = row.get_next_sibling()
 
     def toggle_quicklook(self, row=None) -> None:
         if row is not None and row is not self.listbox.get_selected_row():
@@ -3537,10 +3917,12 @@ class SpotlightWindow(Gtk.ApplicationWindow):
     def _apply_whisper(self, recording: bool) -> None:
         self.status.setdefault("services", {}).setdefault("whisper", {})["recording"] = recording
         # The pill's Studio button glows red while dictation listens.
-        if recording:
-            self.chip_btn.add_css_class("recording")
-        else:
-            self.chip_btn.remove_css_class("recording")
+        if recording != self.chip_btn.has_css_class("recording"):
+            if recording:
+                self.chip_btn.add_css_class("recording")
+            else:
+                self.chip_btn.remove_css_class("recording")
+            self.chip_btn.get_child().queue_draw()   # the sparkle glyph takes the red tint
         busy_child = getattr(self.whisper_btn, "_ane_child", None)
         if busy_child is None:
             self.whisper_btn.set_child(self._icon_text(("media-playback-stop-symbolic",) if recording
@@ -3804,6 +4186,8 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._activate_on_results = None
         self._sel_row = None
         self.listbox.remove_all()
+        self._row_cache.clear()
+        self._end_morph()
         self.badge.set_visible(False)
         self.banner.set_visible(False)
         self.preview_stack.set_visible_child_name("none")
@@ -3835,9 +4219,22 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._sync_layout(animate=False)
 
     def play_appear(self) -> None:
+        if self._appear_id:
+            GLib.source_remove(self._appear_id)
         self.glass.remove_css_class("appear")
         self.glass.add_css_class("appear")
-        GLib.timeout_add(260, lambda: (self.glass.remove_css_class("appear"), GLib.SOURCE_REMOVE)[1])
+        self._appear_id = GLib.timeout_add(260, self._appear_done)
+
+    def _appear_done(self) -> bool:
+        self._appear_id = 0
+        self.glass.remove_css_class("appear")
+        return GLib.SOURCE_REMOVE
+
+    def redraw_glyphs(self) -> None:
+        """After a theme reload: the cairo glyphs repaint in the new foreground."""
+        for w in (self.search_icon, self.clear_btn.get_child(), self.list_btn.get_child(),
+                  self.apps_btn.get_child(), self.chip_btn.get_child()):
+            w.queue_draw()
 
     def _on_close_request(self, _win) -> bool:
         if self._dialog_open:
@@ -3896,6 +4293,7 @@ class AneSpotlightApp(_AppBase):
         self._busy = 0
         self._quit_when_idle = False
         self._held = False
+        self._trim_id = 0
 
     # ---- lifecycle ------------------------------------------------------
 
@@ -4023,6 +4421,8 @@ class AneSpotlightApp(_AppBase):
             settings = Gtk.Settings.get_default()
             if settings is not None:
                 settings.set_property("gtk-application-prefer-dark-theme", self.theme.mode != "light")
+        if self.window is not None:
+            self.window.redraw_glyphs()
 
     # ---- IPC --------------------------------------------------------------
 
@@ -4089,7 +4489,7 @@ class AneSpotlightApp(_AppBase):
 
     def open_result(self, r: Result, reveal: bool) -> None:
         action = "reveal" if reveal else "open"
-        if self.window is not None and self.window.daemon_up:
+        if self.window is not None and self.window.daemon_up is not False:
             def done(resp, err):
                 # Fall back locally only when the daemon did not take the request,
                 # never after a timeout (it may already have launched it).
@@ -4107,6 +4507,48 @@ class AneSpotlightApp(_AppBase):
         display = Gdk.Display.get_default()
         return display.get_app_launch_context() if display is not None else None
 
+    # Offline launches (daemon down) get the same treatment as ane-spotlightd's: each one
+    # runs in its own transient scope under app.slice, never inside this process's cgroup
+    # (ane-spotlight-ui.service), so restarting or stopping the launcher cannot kill them.
+    _SCOPE_ARGS = ("--user", "--scope", "--quiet", "--collect", "--slice=app.slice", "--")
+
+    @classmethod
+    def _scope_prefix(cls) -> list[str]:
+        sr = GLib.find_program_in_path("systemd-run")
+        if not sr or not (runtime_dir() / "systemd" / "private").exists():   # no user manager
+            return []
+        return [sr, *cls._SCOPE_ARGS]
+
+    @staticmethod
+    def _spawn(argv: list[str]) -> bool:
+        """Start argv detached (GSubprocess reaps it); False if it could not be started."""
+        try:
+            launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDOUT_SILENCE |
+                                                  Gio.SubprocessFlags.STDERR_SILENCE)
+            launcher.set_cwd(str(HOME))
+            launcher.spawnv(argv)
+            return True
+        except GLib.Error as exc:
+            log("launch failed:", exc.message)
+            return False
+
+    def _open_uri(self, uri: str) -> None:
+        scope = self._scope_prefix()
+        gio = GLib.find_program_in_path("gio") if scope else None
+        if gio and self._spawn(scope + [gio, "open", uri]):
+            return
+        Gio.AppInfo.launch_default_for_uri(uri, self._launch_context())
+
+    def _run_scoped(self, cmdline: str) -> bool:
+        scope = self._scope_prefix()
+        if not scope or not cmdline:
+            return False
+        try:
+            argv = GLib.shell_parse_argv(cmdline)[1]
+        except GLib.Error:
+            return False
+        return bool(argv) and self._spawn(scope + list(argv))
+
     def _local_open(self, r: Result, reveal: bool) -> None:
         ctx = self._launch_context()
         try:
@@ -4114,26 +4556,44 @@ class AneSpotlightApp(_AppBase):
                 self._reveal(r.path)
                 return
             if r.category == "web" and r.url:
-                Gio.AppInfo.launch_default_for_uri(r.url, ctx)
+                self._open_uri(r.url)
                 return
             if r.category == "commands" and r.exec:
                 cmd = _FIELD_CODE_RE.sub("", r.exec).strip()
-                Gio.AppInfo.create_from_commandline(cmd, r.title or None, Gio.AppInfoCreateFlags.NONE).launch([], ctx)
+                if not self._run_scoped(cmd):
+                    Gio.AppInfo.create_from_commandline(cmd, r.title or None,
+                                                        Gio.AppInfoCreateFlags.NONE).launch([], ctx)
                 return
             if r.category == "apps":
                 info = None
+                # PyGObject raises TypeError ("constructor returned NULL") for an id or file
+                # that does not resolve (an app uninstalled since the index was read).
                 if r.id.endswith(".desktop"):
-                    info = DesktopAppInfo.new(r.id)
+                    try:
+                        info = DesktopAppInfo.new(r.id)
+                    except TypeError:
+                        info = None
                 if info is None and r.path.endswith(".desktop") and os.path.isfile(r.path):
-                    info = DesktopAppInfo.new_from_filename(r.path)
-                if info is None and r.exec:
-                    cmd = _FIELD_CODE_RE.sub("", r.exec).strip()
-                    info = Gio.AppInfo.create_from_commandline(cmd, r.title, Gio.AppInfoCreateFlags.NONE)
+                    try:
+                        info = DesktopAppInfo.new_from_filename(r.path)
+                    except TypeError:
+                        info = None
                 if info is not None:
+                    # `gio launch` keeps GLib's own .desktop handling (Terminal=, DBusActivatable, ...).
+                    scope = self._scope_prefix()
+                    gio = GLib.find_program_in_path("gio") if scope else None
+                    path = desktop_attr(info, "get_filename")
+                    if gio and path and self._spawn(scope + [gio, "launch", path]):
+                        return
                     info.launch([], ctx)
                     return
+                if r.exec:
+                    cmd = _FIELD_CODE_RE.sub("", r.exec).strip()
+                    if not self._run_scoped(cmd):
+                        Gio.AppInfo.create_from_commandline(cmd, r.title, Gio.AppInfoCreateFlags.NONE).launch([], ctx)
+                    return
             if r.path:
-                Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(r.path).get_uri(), ctx)
+                self._open_uri(Gio.File.new_for_path(r.path).get_uri())
         except GLib.Error as exc:
             log("open failed:", exc.message)
 
@@ -4151,7 +4611,7 @@ class AneSpotlightApp(_AppBase):
                 parent = Gio.File.new_for_path(path).get_parent()
                 if parent is not None:
                     try:
-                        Gio.AppInfo.launch_default_for_uri(parent.get_uri(), self._launch_context())
+                        self._open_uri(parent.get_uri())
                     except GLib.Error as exc:
                         log("reveal failed:", exc.message)
             self._maybe_quit()
@@ -4165,7 +4625,7 @@ class AneSpotlightApp(_AppBase):
             self._busy = max(0, self._busy - 1)
             parent = Gio.File.new_for_path(path).get_parent()
             if parent is not None:
-                Gio.AppInfo.launch_default_for_uri(parent.get_uri(), self._launch_context())
+                self._open_uri(parent.get_uri())
 
     # ---- visibility -------------------------------------------------------
 
@@ -4189,6 +4649,7 @@ class AneSpotlightApp(_AppBase):
             win.restore_position()
         win.present()
         win._focus_entry()
+        win._kick_resize(0.05)   # mapped now: the surface follows the glass again
         if not was_visible:
             if not win.layer_shell:
                 win.restore_position()
@@ -4200,6 +4661,7 @@ class AneSpotlightApp(_AppBase):
         if self.window is not None:
             self.window.save_position()
             self.window.stop_status()
+            self.window.prepare_hide()
             self.window.set_visible(False)
 
     def dismiss(self) -> None:
@@ -4208,12 +4670,38 @@ class AneSpotlightApp(_AppBase):
             return
         win.save_position()
         win.stop_status()
+        win.prepare_hide()
         win.set_visible(False)
         if self.daemon_mode:
             win.reset()
+            self._schedule_trim()
         else:
             self._quit_when_idle = True
             self._maybe_quit()
+
+    # ---- memory while resident and hidden ---------------------------------------
+
+    def _schedule_trim(self) -> None:
+        if self._trim_id:
+            GLib.source_remove(self._trim_id)
+        self._trim_id = GLib.timeout_add(1500, self._trim_memory)
+
+    def _trim_memory(self) -> bool:
+        """Resident daemon, hidden: drop big decoded previews, collect the rows and
+        closures of the last session, and hand freed heap pages back to the kernel."""
+        self._trim_id = 0
+        if self.window is None or self.window.get_visible():
+            return GLib.SOURCE_REMOVE
+        if self.images is not None:
+            self.images.trim()
+        gc.collect()
+        trim = getattr(_LIBC, "malloc_trim", None) if _LIBC is not None else None
+        if trim is not None:
+            try:
+                trim(0)
+            except (OSError, ctypes.ArgumentError):
+                pass
+        return GLib.SOURCE_REMOVE
 
     def toggle(self, panel=None, category=None, query=None) -> None:
         win = self.window

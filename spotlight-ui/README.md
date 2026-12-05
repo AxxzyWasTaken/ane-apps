@@ -20,10 +20,10 @@ Arch packages: `python python-gobject python-cairo gtk4 libadwaita` (`gtk4-layer
 
 ## The three states
 
-One glass surface, always 660 px wide, that only ever grows downwards from the capsule:
+One glass surface, always 580 px wide, that only ever grows downwards from the capsule:
 
-1. **Idle capsule.** An empty query shows only a 660 x 56 px pill (`border-radius: 28px`,
-   so the ends are exact semicircles): magnifier, "Spotlight Search", and two quiet
+1. **Idle capsule.** An empty query shows only a plump 580 x 64 px pill (`border-radius: 32px`,
+   so the ends are exact semicircles): a drawn magnifier, a blank field, and two quiet
    round buttons at the right end, **Apps** (`Ctrl+1`) and **ANE Studio** (`Ctrl+,`).
    No strip, cards or footer.
 2. **Results card.** Typing grows the same surface into a single-column card: an inset
@@ -83,8 +83,8 @@ Install the two scripts on `PATH` (e.g. `/usr/local/bin/ane-spotlight-ui` and
 o.launch_on_start("ane-spotlight-ui --daemon")
 
 -- ~/.config/hypr/windows.lua (or looknfeel.lua): the draggable floating glass window.
--- rounding = 28 matches the glass corner radius in style.css: exact semicircle ends on
--- the 56 px capsule, and the same corners on the expanded card, so the blur stops
+-- rounding = 32 matches the glass corner radius in style.css: exact semicircle ends on
+-- the 64 px capsule, and the same corners on the expanded card, so the blur stops
 -- exactly at the glass edge. Omit a static `move = ...` rule so Spotlight can remember
 -- where you dragged it across close/reopen (Ctrl+0 or double-clicking the empty
 -- capsule resets it back to top-center).
@@ -92,7 +92,7 @@ o.window("^org\\.aurora\\.AneSpotlight$", {
   float = true,
   pin = true,
   border_size = 0,
-  rounding = 28,
+  rounding = 32,
 })
 
 -- ~/.config/hypr/bindings.lua: take over SUPER + SPACE from the Omarchy menu.
@@ -104,8 +104,8 @@ o.bind("SUPER + SPACE", "ANE Spotlight", "/usr/local/bin/ane-spotlight-toggle")
 
 ### Liquid Glass blur
 
-The glass is tinted only ~40 % (~46 % on light themes), with a diagonal specular sheen,
-a bright 1 px rim and an inset top-edge highlight, so the compositor's backdrop blur
+The glass is tinted ~60 % (~70 % on light themes), with a top-left caustic, a crisp
+specular top bevel, a faint bottom rim bounce and a clean inner edge, so the compositor's backdrop blur
 does the frosting and its vibrancy carries the wallpaper's colour through, as in macOS
 26. Omarchy ships with blur off; turn on a strong, vibrant blur in
 `~/.config/hypr/looknfeel.lua`:
@@ -116,11 +116,11 @@ hl.config({
     rounding_power = 2.0,  -- circular corners, like the CSS border-radius (4.0 would be a squircle)
     blur = {
       enabled = true,
-      size = 14,
-      passes = 4,          -- strong macOS 26 frost; text stays sharp, the glass is above it
+      size = 24,
+      passes = 6,          -- strong macOS 26 frost; text stays sharp, the glass is above it
       new_optimizations = true,
       xray = false,        -- blur the real windows behind it, not only the wallpaper
-      vibrancy = 0.65,
+      vibrancy = 0.70,
       vibrancy_darkness = 0.25,
       contrast = 1.05,
       brightness = 0.95,
@@ -139,19 +139,20 @@ rules. With `--layer-shell` the HUD is a layer surface instead; blur it with
 
 Classic `hyprland.conf` equivalents: `exec-once = ane-spotlight-ui --daemon`,
 `unbind = SUPER, SPACE`, `bind = SUPER, SPACE, exec, ane-spotlight-toggle`,
-`decoration { blur { size = 14; passes = 4; vibrancy = 0.65 } }`, and
-`windowrule = float on, pin on, border_size 0, rounding 28, match:class ^org\.aurora\.AneSpotlight$`
+`decoration { blur { size = 24; passes = 6; vibrancy = 0.70 } }`, and
+`windowrule = float on, pin on, border_size 0, rounding 32, match:class ^org\.aurora\.AneSpotlight$`
 in your Hyprland version's rule syntax.
 
 ## Architecture
 
 - **One surface.** By default the HUD is an undecorated floating `xdg_toplevel`
-  (`app_id` `org.aurora.AneSpotlight`) that is exactly the 660 px glass, so the
+  (`app_id` `org.aurora.AneSpotlight`) that is exactly the 580 px glass, so the
   compositor's blur, rounding and shadow line up with it. The width never changes between
   the capsule, the results, Apps and Studio, so the window only grows and shrinks
   downwards and the saved drag position stays exact. Results, Quick Look, the Apps grid,
   Studio and toasts are revealers and stacks inside that one window (a revealer opens the
-  body from the capsule, a height-interpolating stack cross-fades between panels): **no
+  body from the capsule, a stack cross-fades between panels while a clip around it glides
+  to the new height, so every panel is always laid out at its full size): **no
   GtkPopover, tooltips, context menus or other subsurfaces** (Hyprland 0.56.2 crashes when
   a subsurface client dies). GtkText's right-click menu and emoji chooser are blocked for
   the same reason. `--layer-shell` (or `ANE_SPOTLIGHT_LAYER_SHELL=1`) loads
@@ -183,23 +184,35 @@ in your Hyprland version's rule syntax.
   re-focusing puts the caret at the end, so typed characters never replace each other.
 - **Size follows content.** The window's default height is 1 px, so the surface always
   takes the content's minimum height; the results and Apps scrollers get their content
-  height (capped) as `min-content-height`. A tick callback re-applies both while the
-  revealers and the stack animate: 56 px capsule, ~180-500 px results, ~530 px Apps,
-  ~510 px Studio, and back.
+  height (capped) as `min-content-height`. A frame-clock tick re-applies both while the
+  revealers animate and while the panel morph (200 ms, ease-out cubic) glides the card
+  between panels: 64 px capsule, ~190-500 px results, ~530 px Apps, ~515 px Studio, and
+  back. The tick only runs on a mapped window, only resets the default size when the
+  surface is actually off, and is removed before every hide (`prepare_hide()`), so nothing
+  resizes a surface that is unmapping. GTK stays free of `Trying to measure ...`
+  warnings: no page is ever allocated below its minimum, and the Quick Look pages can
+  never ask for more than the pane's width.
 - **Never blocks the UI.** Every socket call runs on a worker thread
   (`AneClient`, one connection per newline-delimited JSON request) and returns
-  through `GLib.idle_add`. Searches are debounced by 60 ms and tagged with a
+  through `GLib.idle_add`. Searches are debounced by 25 ms and tagged with a
   generation number so stale answers are dropped; Enter during the debounce fires the
-  search at once and opens the top match when it lands. Thumbnails and previews are
-  decoded and scaled off-thread by GdkPixbuf into `Gdk.MemoryTexture`s (LRU cache).
+  search at once and opens the top match when it lands. An answer identical to the one
+  on screen keeps its rows untouched, and rows are reused by content while a query is
+  refined. Thumbnails and previews are decoded and scaled off-thread by GdkPixbuf into
+  `Gdk.MemoryTexture`s (LRU bounded at 48 MB). While the resident HUD is hidden it drops
+  large previews, collects the last session's rows and returns freed heap to the kernel
+  (`malloc_trim`).
 - **Graceful daemon loss.** If the socket is missing, refusing, or the daemon replies
   `ok:false` (warming up), the HUD falls back to local `.desktop` app search plus the
   Omarchy quick actions under their canonical IDs (`cmd:appearance.theme`,
   `cmd:appearance.background`, `cmd:system.lock`, `cmd:learn.keybindings`), with a
   `LOCAL` badge and a yellow banner, and the status poll keeps retrying. Open and reveal
-  go to the daemon (`op: action`) and fall back to Gio (`DesktopAppInfo.launch`,
-  `launch_default_for_uri`, `FileManager1.ShowItems`) only when the daemon did not take
-  the request, never after a timeout.
+  go to the daemon (`op: action`) and fall back to local launching only when the daemon
+  did not take the request, never after a timeout. Local launches run in their own
+  transient scope (`systemd-run --user --scope --quiet --collect --slice=app.slice --`
+  with `gio launch` / `gio open`, as the daemon does), so they never live in
+  `ane-spotlight-ui.service`'s cgroup; without a user systemd they use Gio in-process
+  (`DesktopAppInfo.launch`, `launch_default_for_uri`, `FileManager1.ShowItems`).
 - **Apps index.** `Gio.AppInfo.get_all()` (re-read at most once a minute) feeds the
   grid and the offline search; `DesktopAppInfo` getters such as `get_categories()` go
   through a helper that works on every PyGObject (with `GioUnix` loaded, 3.50 only

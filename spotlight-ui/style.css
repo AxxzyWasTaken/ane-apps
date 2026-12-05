@@ -1,19 +1,21 @@
 /*
  * ANE Spotlight: default theme, after macOS 26 (Tahoe) Liquid Glass Spotlight.
  *
- * One airy glass surface: a light ~40 % tint (the compositor's strong backdrop
- * blur does the frosting and the vibrancy), a diagonal specular sheen from the
- * top-left, a crisp luminous 1 px rim that is brightest along the top edge, and
- * frosted capsules for every pill, selection and tile highlight.
+ * One thick, curved pane of glass: a ~60 % tint (~70 % on light themes) that the
+ * compositor's strong backdrop blur frosts and saturates, a top-left caustic where
+ * the curve faces the light, a crisp specular bevel along the top edge, a faint
+ * bounce of light re-entering through the bottom rim, and a clean inner edge. Every
+ * pill, selection and tile highlight is a smaller piece of the same frosted glass.
  *
- * Pair it with Hyprland `rounding = 28` on the window rule: on the 56 px idle
- * capsule that gives exact semicircle ends, and the expanded card keeps the same
- * 28 px corners, so the blur never bleeds past the glass.
+ * Pair it with the Hyprland layer / window rule `rounding = 32` (blur size 24,
+ * passes 6, vibrancy 0.70, xray off): on the 64 px idle capsule that gives exact
+ * semicircle ends, and the expanded card keeps the same 32 px corners, so the blur
+ * never bleeds past the glass.
  *
  * The launcher appends, in this order, Omarchy colors (colors.toml /
- * spotifast.json), light-mode tweaks, the rendered Omarchy template
- * (ane-spotlight.css) and ~/.config/ane-spotlight/theme.css after this file,
- * so any of them can redefine the @ane_* colors below or override single rules.
+ * spotifast.json), light-mode tokens, the rendered Omarchy template
+ * (ane-spotlight.css) and ~/.config/ane-spotlight/theme.css after this file, so
+ * any of them can redefine the @ane_* colors below or override single rules.
  */
 
 @define-color ane_bg #15161b;
@@ -23,14 +25,27 @@
 @define-color ane_green #4ade80;
 @define-color ane_yellow #facc15;
 @define-color ane_red #f87171;
-@define-color ane_hairline rgba(255, 255, 255, 0.12);
+@define-color ane_hairline rgba(255, 255, 255, 0.10);
 @define-color ane_highlight rgba(255, 255, 255, 0.07);
 @define-color ane_surface rgba(255, 255, 255, 0.06);
 @define-color ane_surface_hover rgba(255, 255, 255, 0.10);
 @define-color ane_shadow rgba(0, 0, 0, 0.42);
-@define-color ane_well rgba(0, 0, 0, 0.22);        /* recessed panels: previews, snippets */
+@define-color ane_well rgba(0, 0, 0, 0.20);        /* recessed panels: previews, snippets */
 @define-color ane_rim #ffffff;                      /* specular light on glass edges and pills */
-@define-color ane_text_shadow rgba(0, 0, 0, 0.28);  /* keeps text crisp over bright wallpapers */
+@define-color ane_text_shadow rgba(0, 0, 0, 0.24);  /* keeps text crisp over bright wallpapers */
+
+/* Material tokens. Light themes get their own values from the launcher, so these
+ * are the only knobs between the dark and the light glass. */
+@define-color ane_tint alpha(@ane_bg, 0.60);        /* the glass body */
+@define-color ane_fill alpha(@ane_rim, 0.075);      /* resting pills, chips, key caps */
+@define-color ane_fill_hover alpha(@ane_rim, 0.125);
+@define-color ane_fill_on alpha(@ane_rim, 0.21);    /* the checked filter pill */
+@define-color ane_sel alpha(@ane_rim, 0.13);        /* selected row / app tile */
+@define-color ane_hover alpha(@ane_rim, 0.05);
+@define-color ane_spec alpha(@ane_rim, 0.22);       /* specular top hairline of pills and selections */
+@define-color ane_ring alpha(@ane_rim, 0.05);       /* whisper inner edge */
+@define-color ane_divider alpha(@ane_fg, 0.10);     /* centre of the feathered dividers */
+@define-color ane_card alpha(@ane_rim, 0.055);      /* Studio / Quick Look cards */
 
 /* ------------------------------------------------------------------ */
 /* Window and glass                                                    */
@@ -46,25 +61,24 @@ window.ane-window.background {
 }
 
 .ane-glass {
-  background-color: alpha(@ane_bg, 0.62);
+  background-color: @ane_tint;
   background-image:
-    /* diagonal specular sheen, light from the top-left */
-    linear-gradient(162deg,
-      alpha(@ane_rim, 0.15) 0%,
-      alpha(@ane_rim, 0.055) 24%,
-      alpha(@ane_rim, 0.0) 52%),
-    /* soft top-down falloff, a touch deeper at the bottom */
-    linear-gradient(180deg,
-      alpha(@ane_rim, 0.05) 0%,
-      alpha(@ane_rim, 0.0) 42%,
-      alpha(@ane_bg, 0.08) 100%);
+    /* caustic: light pooling where the curved top-left edge faces the light */
+    radial-gradient(ellipse at 0% 0%, alpha(@ane_rim, 0.12), alpha(@ane_rim, 0.035) 32%, alpha(@ane_rim, 0.0) 58%),
+    /* a long, faint specular sweep across the pane */
+    linear-gradient(158deg, alpha(@ane_rim, 0.06) 0%, alpha(@ane_rim, 0.0) 36%),
+    /* bounce: light re-entering through the bottom rim */
+    linear-gradient(0deg, alpha(@ane_rim, 0.045) 0px, alpha(@ane_rim, 0.0) 16px),
+    /* body: a touch denser toward the bottom, like thicker glass */
+    linear-gradient(180deg, alpha(@ane_rim, 0.02) 0%, alpha(@ane_bg, 0.07) 100%);
   border: 1px solid;
-  border-color: alpha(@ane_rim, 0.40) alpha(@ane_rim, 0.22) alpha(@ane_rim, 0.14) alpha(@ane_rim, 0.22);
+  border-color: alpha(@ane_rim, 0.30) alpha(@ane_rim, 0.16) alpha(@ane_rim, 0.11) alpha(@ane_rim, 0.16);
   border-radius: 32px;
   box-shadow:
-    inset 0 1px 0 0 alpha(@ane_rim, 0.30),
-    inset 0 -1px 0 0 alpha(@ane_rim, 0.08),
+    inset 0 1px 0 0 alpha(@ane_rim, 0.24),
+    inset 0 -1px 0 0 alpha(@ane_rim, 0.06),
     inset 0 0 0 1px alpha(@ane_rim, 0.03),
+    inset 0 10px 18px -14px alpha(@ane_rim, 0.16),
     0 18px 40px -12px @ane_shadow,
     0 2px 8px 0 alpha(@ane_shadow, 0.40);
   color: @ane_fg;
@@ -73,12 +87,14 @@ window.ane-window.background {
   font-size: 13px;
 }
 
-/* Tight glass surface bounds (no outer drop shadow to clip or blur). */
+/* The surface is exactly the glass (no outer drop shadow to clip or blur): the depth
+ * comes from the inner bevel, the inner edge and the soft light under the top rim. */
 window.ane-window .ane-glass {
   box-shadow:
-    inset 0 1px 0 0 alpha(@ane_rim, 0.30),
-    inset 0 -1px 0 0 alpha(@ane_rim, 0.08),
-    inset 0 0 0 1px alpha(@ane_rim, 0.03);
+    inset 0 1px 0 0 alpha(@ane_rim, 0.24),
+    inset 0 -1px 0 0 alpha(@ane_rim, 0.06),
+    inset 0 0 0 1px alpha(@ane_rim, 0.03),
+    inset 0 10px 18px -14px alpha(@ane_rim, 0.16);
 }
 
 .ane-glass label,
@@ -91,11 +107,14 @@ window.ane-window .ane-glass {
 .ane-glass .ane-row-sub,
 .ane-glass .ane-row-hint,
 .ane-glass .ane-section-title,
-.ane-glass .ane-card-sub {
-  text-shadow: 0 1px 1px alpha(@ane_text_shadow, 0.55);
+.ane-glass .ane-card-sub,
+.ane-glass .ane-badge,
+.ane-glass button.ane-filter label {
+  text-shadow: 0 1px 1px alpha(@ane_text_shadow, 0.5);
 }
 
-.tnum { font-feature-settings: "tnum"; }
+/* tabular figures, with Inter's character variants kept */
+.tnum { font-feature-settings: "tnum", "cv02", "cv03", "cv04", "cv11", "ss01"; }
 
 @keyframes ane-appear {
   from { opacity: 0; transform: translateY(-6px) scale(0.985); }
@@ -114,28 +133,44 @@ label { color: inherit; }
   font-family: "Adwaita Mono", "CaskaydiaCove Nerd Font Propo", "JetBrains Mono", monospace;
 }
 
-/* Inset hairline under the search bar (as in macOS 26) and between Apps sections. */
+/* Feathered hairlines: under the search bar (as in macOS 26), between Apps sections
+ * and beside Quick Look. They fade out toward their ends instead of cutting across. */
 separator.ane-sep {
-  background-color: @ane_hairline;
+  background-color: transparent;
+  background-image: linear-gradient(90deg, alpha(@ane_divider, 0.0) 0%, @ane_divider 16%,
+                                    @ane_divider 84%, alpha(@ane_divider, 0.0) 100%);
   min-width: 1px;
   min-height: 1px;
   margin: 0;
 }
 
-separator.ane-sep.inset { margin: 0 18px; }
-separator.ane-sep.section { margin: 6px 8px 2px 8px; background-color: alpha(@ane_fg, 0.08); }
+separator.ane-sep.vertical {
+  background-image: linear-gradient(180deg, alpha(@ane_divider, 0.0) 0%, @ane_divider 14%,
+                                    @ane_divider 86%, alpha(@ane_divider, 0.0) 100%);
+}
+
+separator.ane-sep.inset { margin: 0 16px; }
+separator.ane-sep.section {
+  margin: 6px 6px 2px 6px;
+  background-image: linear-gradient(90deg, alpha(@ane_divider, 0.0) 0%, alpha(@ane_divider, 0.75) 10%,
+                                    alpha(@ane_divider, 0.75) 90%, alpha(@ane_divider, 0.0) 100%);
+}
+
+/* Vector glyphs (magnifier, apps grid, sparkles, clear, eye): drawn in the current
+ * colour, levels are opacity so hover fades are free. */
+.ane-glyph { color: @ane_fg; opacity: 0.56; transition: opacity 160ms ease-out; }
 
 /* ------------------------------------------------------------------ */
 /* Search capsule                                                      */
 /* ------------------------------------------------------------------ */
 
 .ane-search-row {
-  padding: 0 14px 0 22px;
+  padding: 0 15px 0 22px;
 }
 
 .ane-search-icon {
-  color: alpha(@ane_fg, 0.62);
-  -gtk-icon-size: 23px;
+  opacity: 0.58;
+  -gtk-icon-size: 21px;
 }
 
 text.ane-search-entry {
@@ -147,58 +182,64 @@ text.ane-search-entry {
   caret-color: @ane_fg;
   font-family: "Inter Display", "Inter", "Inter Variable", "Adwaita Sans", sans-serif;
   font-feature-settings: "cv02", "cv03", "cv04", "cv11", "ss01";
-  font-size: 21px;
+  font-size: 22px;
   font-weight: 400;
-  letter-spacing: -0.25px;
+  letter-spacing: -0.35px;
   padding: 0;
 }
 
 text.ane-search-entry placeholder {
-  color: alpha(@ane_fg, 0.44);
-}
-
-text.ane-search-entry selection {
-  background-color: alpha(@ane_accent, 0.35);
-  color: @ane_fg;
-}
-
-/* Quiet round buttons in the capsule's right end (Apps grid, ANE Studio, clear). */
-button.ane-icon-btn {
-  min-width: 30px;
-  min-height: 30px;
-  padding: 0;
-  border-radius: 99px;
-  background: none;
-  border: 1px solid transparent;
-  box-shadow: none;
-  color: alpha(@ane_fg, 0.55);
-  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
-}
-
-button.ane-icon-btn:hover {
-  background-color: alpha(@ane_rim, 0.11);
-  border-color: alpha(@ane_rim, 0.10);
-  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.18);
-  color: @ane_fg;
-}
-
-button.ane-icon-btn:active,
-button.ane-icon-btn:checked {
-  background-color: alpha(@ane_rim, 0.16);
-  border-color: alpha(@ane_rim, 0.14);
-  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.24);
-  color: @ane_fg;
-}
-
-button.ane-pill-btn {
-  min-width: 34px;
-  min-height: 34px;
   color: alpha(@ane_fg, 0.42);
 }
 
-button.ane-pill-btn image { -gtk-icon-size: 16px; }
+text.ane-search-entry selection {
+  background-color: alpha(@ane_accent, 0.32);
+  color: @ane_fg;
+}
 
-button.ane-clear-btn { color: alpha(@ane_fg, 0.45); }
+/* Quiet round buttons in the capsule's right end (Apps grid, ANE Studio, clear),
+ * the list toggle in Apps view and the rows' Quick Look eye: no box, no border,
+ * just the glyph until the pointer arrives, then a small disc of glass. */
+button.ane-icon-btn {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  border-radius: 99px;
+  border: none;
+  outline: none;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: @ane_fg;
+  transition: background-color 160ms ease-out, box-shadow 160ms ease-out;
+}
+
+button.ane-icon-btn > .ane-glyph,
+button.ane-icon-btn > image { opacity: 0.52; }
+
+button.ane-icon-btn:hover {
+  background-color: alpha(@ane_rim, 0.085);
+  background-image: radial-gradient(circle at 50% 28%, alpha(@ane_rim, 0.09), alpha(@ane_rim, 0.0) 72%);
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.16), inset 0 0 0 1px alpha(@ane_rim, 0.045);
+}
+
+button.ane-icon-btn:hover > .ane-glyph,
+button.ane-icon-btn:hover > image,
+button.ane-icon-btn:checked > .ane-glyph,
+button.ane-icon-btn:checked > image { opacity: 0.94; }
+
+button.ane-icon-btn:active,
+button.ane-icon-btn:checked {
+  background-color: alpha(@ane_rim, 0.13);
+  background-image: radial-gradient(circle at 50% 28%, alpha(@ane_rim, 0.10), alpha(@ane_rim, 0.0) 72%);
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.22), inset 0 0 0 1px alpha(@ane_rim, 0.06);
+}
+
+button.ane-pill-btn { min-width: 34px; min-height: 34px; }
+
+button.ane-clear-btn > .ane-glyph { opacity: 0.38; }
+button.ane-clear-btn:hover > .ane-glyph { opacity: 0.70; }
+button.ane-clear-btn:hover { background: none; box-shadow: none; }
 
 @keyframes ane-pulse {
   0%   { opacity: 1; }
@@ -212,6 +253,8 @@ button.ane-icon-btn.recording {
   animation: ane-pulse 1.2s ease-in-out infinite;
 }
 
+button.ane-icon-btn.recording > .ane-glyph { opacity: 1; }
+
 /* ------------------------------------------------------------------ */
 /* Buttons                                                             */
 /* ------------------------------------------------------------------ */
@@ -220,30 +263,30 @@ button.ane-btn {
   min-height: 28px;
   padding: 0 13px;
   border-radius: 99px;
-  border: 1px solid alpha(@ane_rim, 0.13);
-  background-color: alpha(@ane_rim, 0.08);
-  background-image: none;
-  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.16);
+  border: none;
+  background-color: @ane_fill;
+  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.05), alpha(@ane_rim, 0.0) 70%);
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.15), inset 0 0 0 1px @ane_ring;
   color: @ane_fg;
   font-size: 12px;
   font-weight: 500;
-  transition: background-color 120ms ease, border-color 120ms ease;
+  transition: background-color 140ms ease-out, box-shadow 140ms ease-out;
 }
 
 button.ane-btn:hover {
-  background-color: alpha(@ane_rim, 0.14);
-  border-color: alpha(@ane_rim, 0.22);
+  background-color: @ane_fill_hover;
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.20), inset 0 0 0 1px alpha(@ane_rim, 0.07);
 }
 
-button.ane-btn:active { background-color: alpha(@ane_fg, 0.14); }
+button.ane-btn:active { background-color: @ane_fill_on; }
 
 button.ane-btn:disabled { opacity: 0.45; }
 
 button.ane-btn.accent {
-  background-color: alpha(@ane_accent, 0.88);
-  background-image: linear-gradient(180deg, alpha(#ffffff, 0.18), alpha(#ffffff, 0.0) 60%);
-  border-color: alpha(@ane_accent, 0.9);
-  box-shadow: inset 0 1px 0 0 alpha(#ffffff, 0.35), 0 4px 14px -6px alpha(@ane_accent, 0.6);
+  background-color: alpha(@ane_accent, 0.90);
+  background-image: linear-gradient(180deg, alpha(#ffffff, 0.20), alpha(#ffffff, 0.0) 62%);
+  box-shadow: inset 0 1px 0 0 alpha(#ffffff, 0.38), inset 0 0 0 1px alpha(@ane_accent, 0.6),
+              0 4px 14px -6px alpha(@ane_accent, 0.55);
   color: #0b1220;
   font-weight: 600;
 }
@@ -255,7 +298,8 @@ button.ane-btn.accent:hover { background-color: @ane_accent; }
 button.ane-btn.ane {
   color: @ane_accent;
   background-color: alpha(@ane_accent, 0.12);
-  border-color: alpha(@ane_accent, 0.30);
+  background-image: none;
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.12), inset 0 0 0 1px alpha(@ane_accent, 0.22);
 }
 
 button.ane-btn.ane:hover { background-color: alpha(@ane_accent, 0.20); }
@@ -270,13 +314,13 @@ button.ane-btn.ane-hero-btn {
 }
 
 .ane-btn-kbd {
-  font-family: "Adwaita Mono", "CaskaydiaCove Nerd Font Propo", "JetBrains Mono", monospace;
+  font-family: "Inter", "Inter Variable", "Adwaita Sans", sans-serif;
   font-size: 11px;
-  font-weight: 700;
+  font-weight: 600;
   min-height: 17px;
   padding: 0 5px;
   border-radius: 6px;
-  background-color: alpha(#000000, 0.14);
+  background-color: alpha(#000000, 0.13);
   box-shadow: inset 0 -1px 0 0 alpha(#000000, 0.12);
 }
 
@@ -290,15 +334,15 @@ button.ane-link-btn {
   border: none;
   background: none;
   box-shadow: none;
-  color: alpha(@ane_fg, 0.46);
+  color: alpha(@ane_fg, 0.44);
   font-size: 11.5px;
   font-weight: 500;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color 140ms ease-out, color 140ms ease-out;
 }
 
 button.ane-link-btn:hover {
-  color: @ane_fg;
-  background-color: alpha(@ane_rim, 0.10);
+  color: alpha(@ane_fg, 0.92);
+  background-color: @ane_hover;
 }
 
 /* ------------------------------------------------------------------ */
@@ -310,40 +354,41 @@ button.ane-link-btn:hover {
 }
 
 button.ane-filter {
-  min-height: 24px;
+  min-height: 26px;
   padding: 0 11px;
   border-radius: 99px;
-  border: 1px solid alpha(@ane_rim, 0.10);
-  background-color: alpha(@ane_rim, 0.075);
+  border: none;
+  background-color: @ane_fill;
   background-image: none;
-  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.14);
-  color: alpha(@ane_fg, 0.66);
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.09), inset 0 0 0 1px @ane_ring;
+  color: alpha(@ane_fg, 0.70);
   font-size: 12.5px;
   font-weight: 500;
-  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  transition: background-color 140ms ease-out, color 140ms ease-out, box-shadow 140ms ease-out;
 }
 
 button.ane-filter:hover {
   color: @ane_fg;
-  background-color: alpha(@ane_rim, 0.13);
+  background-color: @ane_fill_hover;
 }
 
+/* The chosen scope: a luminous, white-tinted pill with its own specular edge. */
 button.ane-filter:checked {
   color: @ane_fg;
-  background-color: alpha(@ane_rim, 0.22);
-  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.08), alpha(@ane_rim, 0.0));
-  border-color: alpha(@ane_rim, 0.24);
-  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.30);
+  background-color: @ane_fill_on;
+  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.10), alpha(@ane_rim, 0.0) 72%);
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.32), inset 0 0 0 1px alpha(@ane_rim, 0.07),
+              0 1px 3px alpha(@ane_shadow, 0.22);
 }
 
 /* ANE latency: a whisper at the end of the filter line. */
 .ane-badge {
-  font-family: "Adwaita Mono", "CaskaydiaCove Nerd Font Propo", "JetBrains Mono", monospace;
-  font-feature-settings: "tnum";
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.3px;
-  color: alpha(@ane_fg, 0.40);
+  font-family: "Inter", "Inter Variable", "Adwaita Sans", sans-serif;
+  font-feature-settings: "tnum", "cv02", "cv03", "cv04", "cv11", "ss01";
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.1px;
+  color: alpha(@ane_fg, 0.36);
   padding: 0 2px;
 }
 
@@ -361,54 +406,54 @@ list.ane-results {
 }
 
 list.ane-results > row.ane-row {
-  border-radius: 14px;
-  padding: 8px 10px 8px 9px;
+  border-radius: 16px;
+  padding: 7px 10px 7px 9px;
   margin: 0;
   background: none;
   outline: none;
-  transition: background-color 90ms ease;
+  box-shadow: none;
+  transition: background-color 90ms ease-out;
 }
 
 list.ane-results > row.ane-row:hover {
-  background-color: alpha(@ane_rim, 0.05);
+  background-color: @ane_hover;
 }
 
-/* Selection: a full-width frosted pill with a specular top edge. */
+/* Selection: a full-width frosted pill with a specular top edge (macOS 26). */
 list.ane-results > row.ane-row:selected {
-  background-color: alpha(@ane_rim, 0.15);
-  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.06), alpha(@ane_rim, 0.0));
-  box-shadow:
-    inset 0 1px 0 0 alpha(@ane_rim, 0.22),
-    inset 0 0 0 1px alpha(@ane_rim, 0.06),
-    0 2px 10px -4px alpha(@ane_shadow, 0.35);
+  background-color: @ane_sel;
+  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.07), alpha(@ane_rim, 0.0) 65%);
+  box-shadow: inset 0 1px 0 0 @ane_spec, inset 0 0 0 1px @ane_ring;
 }
 
 .ane-thumb {
-  min-width: 34px;
-  min-height: 34px;
-  border-radius: 9px;
+  min-width: 36px;
+  min-height: 36px;
+  border-radius: 10px;
   background-color: @ane_surface;
-  border: 1px solid alpha(@ane_fg, 0.06);
+  border: none;
+  box-shadow: inset 0 0 0 1px alpha(@ane_fg, 0.05);
 }
 
-.ane-thumb image { color: alpha(@ane_fg, 0.78); }
+.ane-thumb image { color: alpha(@ane_fg, 0.80); }
 
-.ane-thumb.has-thumb { border-color: transparent; }
+.ane-thumb.has-thumb { box-shadow: none; }
 
 .ane-thumb.app {
   background: none;
-  border-color: transparent;
+  box-shadow: none;
 }
 
-.ane-thumb.app image { -gtk-icon-shadow: 0 1px 3px alpha(#000000, 0.25); }
+.ane-thumb.app image { -gtk-icon-shadow: 0 1px 1px alpha(#000000, 0.14), 0 2px 5px alpha(#000000, 0.18); }
 
+/* Omarchy actions, web and calc: a symbol on a small frosted tile. */
 .ane-thumb.commands,
 .ane-thumb.web,
 .ane-thumb.calc {
   border-radius: 10px;
-  background-color: alpha(@ane_rim, 0.11);
-  border-color: alpha(@ane_rim, 0.14);
-  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.20);
+  background-color: alpha(@ane_rim, 0.10);
+  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.10), alpha(@ane_rim, 0.015));
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.22), inset 0 0 0 1px alpha(@ane_rim, 0.06);
 }
 
 .ane-thumb.calc image { color: @ane_accent; }
@@ -417,28 +462,32 @@ list.ane-results > row.ane-row:selected {
 .ane-row-title {
   font-size: 14.5px;
   font-weight: 500;
+  letter-spacing: -0.15px;
   color: @ane_fg;
 }
 
 .ane-row-sub {
   font-size: 12px;
+  font-weight: 400;
   color: @ane_muted;
 }
 
 .ane-row-hint {
   font-size: 12px;
-  color: alpha(@ane_fg, 0.46);
+  font-weight: 400;
+  color: alpha(@ane_fg, 0.44);
 }
 
-/* Shortcut badge (as macOS's small tinted abbreviation chip). */
+/* Shortcut chip (as macOS's small tinted abbreviation badge). */
 .ane-row-kbd {
   font-size: 11px;
-  font-weight: 600;
-  color: alpha(@ane_fg, 0.80);
-  background-color: alpha(@ane_rim, 0.12);
-  border: 1px solid alpha(@ane_rim, 0.10);
-  border-radius: 7px;
-  padding: 1px 7px;
+  font-weight: 500;
+  color: alpha(@ane_fg, 0.74);
+  background-color: @ane_fill;
+  border: none;
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.10), inset 0 0 0 1px @ane_ring;
+  border-radius: 6px;
+  padding: 2px 7px;
 }
 
 /* Inline ANE pills on a selected image row: "2× ANE" / "Blur BG". */
@@ -446,10 +495,10 @@ button.ane-row-pill {
   min-height: 24px;
   padding: 0 10px;
   border-radius: 99px;
-  border: 1px solid alpha(@ane_accent, 0.30);
+  border: none;
   background-color: alpha(@ane_accent, 0.13);
   background-image: none;
-  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.14);
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.12), inset 0 0 0 1px alpha(@ane_accent, 0.24);
   color: @ane_accent;
   font-size: 11.5px;
   font-weight: 600;
@@ -458,11 +507,10 @@ button.ane-row-pill {
 button.ane-row-pill:hover { background-color: alpha(@ane_accent, 0.22); }
 
 button.ane-row-ql { min-width: 28px; min-height: 28px; }
-button.ane-row-ql image { -gtk-icon-size: 15px; }
 
 /* Calculator / converter instant answer */
 list.ane-results > row.ane-row.calc-hero {
-  padding: 11px 12px 11px 11px;
+  padding: 10px 12px 10px 11px;
   margin-bottom: 4px;
 }
 
@@ -473,41 +521,43 @@ list.ane-results > row.ane-row.calc-hero {
 }
 
 .ane-calc-expr {
-  font-size: 13px;
-  color: alpha(@ane_fg, 0.58);
+  font-size: 12.5px;
+  font-weight: 400;
+  color: alpha(@ane_fg, 0.55);
 }
 
 .ane-calc-value {
+  font-family: "Inter Display", "Inter", "Inter Variable", "Adwaita Sans", sans-serif;
   font-size: 30px;
-  font-weight: 300;
-  letter-spacing: -0.4px;
+  font-weight: 600;
+  letter-spacing: -0.35px;
   color: @ane_fg;
 }
 
-.ane-calc-value.long { font-size: 24px; }
-.ane-calc-value.xlong { font-size: 19px; }
-.ane-calc-value.big { font-size: 40px; }
-.ane-calc-value.big.long { font-size: 30px; }
-.ane-calc-value.big.xlong { font-size: 22px; }
+.ane-calc-value.long { font-size: 24px; letter-spacing: -0.25px; }
+.ane-calc-value.xlong { font-size: 19px; letter-spacing: -0.15px; }
+.ane-calc-value.big { font-size: 40px; letter-spacing: -0.6px; }
+.ane-calc-value.big.long { font-size: 30px; letter-spacing: -0.35px; }
+.ane-calc-value.big.xlong { font-size: 22px; letter-spacing: -0.2px; }
 
 button.ane-enter-pill {
   min-height: 28px;
   padding: 0 12px 0 6px;
   border-radius: 99px;
-  border: 1px solid alpha(@ane_rim, 0.14);
-  background-color: alpha(@ane_rim, 0.10);
-  background-image: none;
-  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.20);
-  color: alpha(@ane_fg, 0.80);
+  border: none;
+  background-color: @ane_fill;
+  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.05), alpha(@ane_rim, 0.0) 70%);
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.18), inset 0 0 0 1px @ane_ring;
+  color: alpha(@ane_fg, 0.78);
   font-size: 12px;
   font-weight: 500;
 }
 
-button.ane-enter-pill:hover { background-color: alpha(@ane_rim, 0.17); color: @ane_fg; }
+button.ane-enter-pill:hover { background-color: @ane_fill_hover; color: @ane_fg; }
 
 button.ane-enter-pill .ane-btn-kbd {
   color: @ane_fg;
-  background-color: alpha(@ane_rim, 0.14);
+  background-color: @ane_fill_hover;
   box-shadow: inset 0 -1px 0 0 alpha(#000000, 0.10);
 }
 
@@ -518,7 +568,8 @@ button.ane-enter-pill .ane-btn-kbd {
   font-size: 11.5px;
   color: @ane_yellow;
   background-color: alpha(@ane_yellow, 0.09);
-  border: 1px solid alpha(@ane_yellow, 0.22);
+  border: none;
+  box-shadow: inset 0 0 0 1px alpha(@ane_yellow, 0.20);
 }
 
 .ane-loading { min-height: 64px; }
@@ -527,86 +578,99 @@ button.ane-enter-pill .ane-btn-kbd {
 /* Quick Look pane (on demand)                                         */
 /* ------------------------------------------------------------------ */
 
-.ane-preview { padding: 14px 16px 16px 16px; }
+.ane-preview { padding: 14px 14px 16px 14px; }
+
+.ane-preview button.ane-btn { padding: 0 11px; }
 
 .ane-media {
   border-radius: 16px;
   background-color: @ane_well;
-  border: 1px solid alpha(@ane_fg, 0.07);
+  box-shadow: inset 0 0 0 1px alpha(@ane_rim, 0.05);
 }
 
 .ane-media-badge {
-  font-family: "Adwaita Mono", "CaskaydiaCove Nerd Font Propo", "JetBrains Mono", monospace;
+  font-family: "Inter", "Inter Variable", "Adwaita Sans", sans-serif;
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.5px;
   color: #ffffff;
-  background-color: alpha(#000000, 0.55);
+  background-color: alpha(#000000, 0.50);
   border-radius: 6px;
   padding: 2px 6px;
   margin: 8px;
 }
 
 .ane-preview-title {
+  font-family: "Inter Display", "Inter", "Inter Variable", "Adwaita Sans", sans-serif;
   font-size: 15px;
   font-weight: 600;
+  letter-spacing: -0.15px;
   color: @ane_fg;
 }
 
 .ane-preview-sub {
   font-size: 11.5px;
+  font-weight: 400;
   color: @ane_muted;
 }
 
 .ane-meta-key {
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 600;
-  letter-spacing: 0.4px;
-  color: @ane_muted;
+  letter-spacing: 0.5px;
+  color: alpha(@ane_fg, 0.50);
 }
 
 .ane-meta-val {
   font-size: 12px;
-  color: alpha(@ane_fg, 0.92);
+  font-weight: 400;
+  font-feature-settings: "tnum", "cv02", "cv03", "cv04", "cv11", "ss01";
+  color: alpha(@ane_fg, 0.90);
 }
 
 .ane-snippet {
   border-radius: 14px;
   background-color: @ane_well;
-  border: 1px solid alpha(@ane_fg, 0.07);
+  box-shadow: inset 0 0 0 1px alpha(@ane_rim, 0.05);
 }
 
 .ane-snippet label {
   font-family: "Adwaita Mono", "CaskaydiaCove Nerd Font Propo", "JetBrains Mono", monospace;
   font-size: 11.5px;
-  color: alpha(@ane_fg, 0.88);
+  color: alpha(@ane_fg, 0.86);
   padding: 10px 12px;
 }
 
-.ane-app-icon { -gtk-icon-size: 80px; }
+.ane-app-icon {
+  -gtk-icon-size: 80px;
+  -gtk-icon-shadow: 0 2px 3px alpha(#000000, 0.16), 0 8px 18px alpha(#000000, 0.22);
+}
 
 .ane-app-title {
+  font-family: "Inter Display", "Inter", "Inter Variable", "Adwaita Sans", sans-serif;
   font-size: 18px;
   font-weight: 600;
+  letter-spacing: -0.25px;
 }
 
 .ane-match {
-  font-family: "Adwaita Mono", "CaskaydiaCove Nerd Font Propo", "JetBrains Mono", monospace;
-  font-size: 10px;
-  font-weight: 600;
-  color: alpha(@ane_fg, 0.7);
-  background-color: alpha(@ane_fg, 0.07);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: alpha(@ane_fg, 0.70);
+  background-color: @ane_fill;
+  box-shadow: inset 0 0 0 1px @ane_ring;
   border-radius: 6px;
-  padding: 1px 5px;
+  padding: 1px 6px;
 }
 
+/* Calculator hero card: the answer large and right-aligned, like a calculator display. */
 .ane-calc-card {
   padding: 16px 20px 18px 20px;
   border-radius: 18px;
-  background-color: @ane_well;
-  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.06), alpha(@ane_rim, 0.0) 55%);
-  border: 1px solid alpha(@ane_rim, 0.10);
-  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.16);
+  background-color: @ane_card;
+  background-image: linear-gradient(165deg, alpha(@ane_rim, 0.07), alpha(@ane_rim, 0.0) 55%);
+  border: none;
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.16), inset 0 0 0 1px @ane_ring;
 }
 
 .ane-action-tile {
@@ -614,9 +678,10 @@ button.ane-enter-pill .ane-btn-kbd {
   min-height: 64px;
   border-radius: 18px;
   background-color: alpha(@ane_rim, 0.09);
-  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.08), alpha(@ane_rim, 0.0));
-  border: 1px solid alpha(@ane_rim, 0.14);
-  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.24);
+  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.10), alpha(@ane_rim, 0.015));
+  border: none;
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.24), inset 0 0 0 1px alpha(@ane_rim, 0.06),
+              0 6px 16px -8px alpha(@ane_shadow, 0.40);
 }
 
 .ane-action-tile image { color: @ane_accent; }
@@ -635,14 +700,15 @@ button.ane-enter-pill .ane-btn-kbd {
 .ane-empty { padding: 18px 0 22px 0; }
 
 .ane-empty-icon {
-  color: alpha(@ane_fg, 0.30);
+  color: alpha(@ane_fg, 0.28);
   -gtk-icon-size: 34px;
 }
 
 .ane-empty-title {
+  font-family: "Inter Display", "Inter", "Inter Variable", "Adwaita Sans", sans-serif;
   font-size: 14px;
   font-weight: 600;
-  color: alpha(@ane_fg, 0.85);
+  color: alpha(@ane_fg, 0.84);
 }
 
 .ane-empty-hint {
@@ -650,15 +716,17 @@ button.ane-enter-pill .ane-btn-kbd {
   color: @ane_muted;
 }
 
+/* Key caps ("Esc", "⏎", "Ctrl 1"): a little raised, like the real ones. */
 .ane-kbd {
-  font-family: "Adwaita Mono", "CaskaydiaCove Nerd Font Propo", "JetBrains Mono", monospace;
+  font-family: "Inter", "Inter Variable", "Adwaita Sans", sans-serif;
   font-size: 10.5px;
   font-weight: 600;
-  color: alpha(@ane_fg, 0.85);
-  background-color: alpha(@ane_fg, 0.07);
-  border: 1px solid @ane_hairline;
-  border-bottom-width: 2px;
-  border-radius: 5px;
+  color: alpha(@ane_fg, 0.80);
+  background-color: @ane_fill;
+  border: none;
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.10), inset 0 -1px 0 0 alpha(#000000, 0.14),
+              inset 0 0 0 1px @ane_ring;
+  border-radius: 6px;
   padding: 1px 6px;
   min-width: 14px;
 }
@@ -670,43 +738,45 @@ button.ane-enter-pill .ane-btn-kbd {
 /* Side padding is APPS_PAD_X in ane-spotlight-ui (the 5 tile columns fill the rest). */
 .ane-apps-content { padding: 2px 12px 12px 12px; }
 
-.ane-section-head { padding: 8px 4px 2px 10px; min-height: 26px; }
+.ane-section-head { padding: 8px 4px 2px 10px; min-height: 24px; }
 
 .ane-section-title {
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
-  color: alpha(@ane_fg, 0.60);
+  letter-spacing: 0.1px;
+  color: alpha(@ane_fg, 0.56);
 }
 
 button.ane-app-tile {
-  padding: 10px 4px 8px 4px;
-  border-radius: 18px;
-  border: 1px solid transparent;
+  padding: 9px 4px 8px 4px;
+  border-radius: 16px;
+  border: none;
   background: none;
   box-shadow: none;
-  transition: background-color 110ms ease, border-color 110ms ease;
+  transition: background-color 110ms ease-out;
 }
 
 button.ane-app-tile:hover {
-  background-color: alpha(@ane_rim, 0.08);
+  background-color: @ane_hover;
 }
 
+/* Keyboard selection: a silky frosted rounded square. */
 button.ane-app-tile.selected {
-  background-color: alpha(@ane_rim, 0.16);
-  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.06), alpha(@ane_rim, 0.0));
-  border-color: alpha(@ane_rim, 0.14);
-  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.24);
+  background-color: @ane_sel;
+  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.07), alpha(@ane_rim, 0.0) 65%);
+  box-shadow: inset 0 1px 0 0 @ane_spec, inset 0 0 0 1px @ane_ring;
 }
 
+/* App icons sit on the glass with a soft contact shadow and a longer ambient one. */
 .ane-app-tile-icon {
-  -gtk-icon-size: 50px;
-  -gtk-icon-shadow: 0 2px 5px alpha(#000000, 0.28);
+  -gtk-icon-size: 52px;
+  -gtk-icon-shadow: 0 1px 1px alpha(#000000, 0.16), 0 3px 8px alpha(#000000, 0.20);
 }
 
 .ane-app-label {
   font-size: 11.5px;
-  font-weight: 400;          /* libadwaita makes button labels bold */
-  color: alpha(@ane_fg, 0.88);
+  font-weight: 500;          /* libadwaita makes button labels bold */
+  color: alpha(@ane_fg, 0.86);
 }
 
 /* ------------------------------------------------------------------ */
@@ -718,18 +788,19 @@ button.ane-app-tile.selected {
 .ane-studio-head { padding: 2px 4px 0 6px; }
 
 .ane-studio-title {
-  font-size: 15px;
-  font-weight: 700;
-  letter-spacing: -0.1px;
+  font-family: "Inter Display", "Inter", "Inter Variable", "Adwaita Sans", sans-serif;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.25px;
 }
 
 .ane-card {
-  padding: 11px 13px;
+  padding: 12px 14px;
   border-radius: 18px;
-  background-color: alpha(@ane_rim, 0.06);
-  background-image: linear-gradient(162deg, alpha(@ane_rim, 0.07), alpha(@ane_rim, 0.0) 55%);
-  border: 1px solid alpha(@ane_rim, 0.11);
-  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.16);
+  background-color: @ane_card;
+  background-image: linear-gradient(165deg, alpha(@ane_rim, 0.06), alpha(@ane_rim, 0.0) 55%);
+  border: none;
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.15), inset 0 0 0 1px @ane_ring;
 }
 
 .ane-card-title {
@@ -740,6 +811,7 @@ button.ane-app-tile.selected {
 
 .ane-card-sub {
   font-size: 11px;
+  font-weight: 400;
   color: @ane_muted;
 }
 
@@ -751,22 +823,23 @@ button.ane-app-tile.selected {
 button.ane-tile {
   padding: 6px 4px;
   border-radius: 12px;
-  border: 1px solid alpha(@ane_rim, 0.06);
-  background-color: alpha(@ane_rim, 0.05);
+  border: none;
+  background-color: alpha(@ane_rim, 0.045);
   background-image: none;
-  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.08);
-  transition: background-color 120ms ease, border-color 120ms ease;
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.08), inset 0 0 0 1px @ane_ring;
+  transition: background-color 140ms ease-out;
 }
 
 button.ane-tile:hover {
-  background-color: alpha(@ane_rim, 0.11);
-  border-color: alpha(@ane_rim, 0.14);
+  background-color: @ane_fill_hover;
 }
 
 .ane-tile-num {
-  font-family: "Adwaita Mono", "CaskaydiaCove Nerd Font Propo", "JetBrains Mono", monospace;
-  font-size: 16px;
+  font-family: "Inter Display", "Inter", "Inter Variable", "Adwaita Sans", sans-serif;
+  font-feature-settings: "tnum", "cv02", "cv03", "cv04", "cv11", "ss01";
+  font-size: 17px;
   font-weight: 600;
+  letter-spacing: -0.2px;
   color: @ane_fg;
 }
 
@@ -822,16 +895,16 @@ switch > slider {
   border-radius: 99px;
   background-color: #ffffff;
   border: none;
-  box-shadow: 0 1px 2px alpha(#000000, 0.35);
+  box-shadow: 0 1px 2px alpha(#000000, 0.30), 0 0 0 0.5px alpha(#000000, 0.06);
 }
 
 .ane-dropzone {
   min-height: 96px;
   padding: 10px;
   border-radius: 14px;
-  border: 1.5px dashed alpha(@ane_fg, 0.18);
+  border: 1.5px dashed alpha(@ane_fg, 0.16);
   background-color: alpha(@ane_well, 0.5);
-  transition: border-color 120ms ease, background-color 120ms ease;
+  transition: border-color 140ms ease-out, background-color 140ms ease-out;
 }
 
 .ane-dropzone.hover {
@@ -840,21 +913,22 @@ switch > slider {
 }
 
 .ane-dropzone image {
-  color: alpha(@ane_fg, 0.45);
+  color: alpha(@ane_fg, 0.42);
   -gtk-icon-size: 26px;
 }
 
 .ane-ba-frame {
   border-radius: 12px;
   background-color: @ane_well;
-  border: 1px solid alpha(@ane_fg, 0.07);
+  box-shadow: inset 0 0 0 1px alpha(@ane_rim, 0.05);
 }
 
 .ane-ba-caption {
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 600;
-  letter-spacing: 0.4px;
-  color: @ane_muted;
+  letter-spacing: 0.5px;
+  font-feature-settings: "tnum", "cv02", "cv03", "cv04", "cv11", "ss01";
+  color: alpha(@ane_fg, 0.50);
 }
 
 button.ane-seg {
@@ -871,15 +945,16 @@ button.ane-seg {
 
 button.ane-seg:checked {
   color: @ane_fg;
-  background-color: alpha(@ane_rim, 0.16);
-  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.22);
+  background-color: @ane_fill_on;
+  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.08), alpha(@ane_rim, 0.0) 72%);
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.26), 0 1px 2px alpha(@ane_shadow, 0.20);
 }
 
 .ane-seg-box {
   padding: 2px;
   border-radius: 99px;
   background-color: alpha(@ane_well, 0.6);
-  border: 1px solid alpha(@ane_fg, 0.06);
+  box-shadow: inset 0 0 0 1px @ane_ring;
 }
 
 /* ------------------------------------------------------------------ */
@@ -891,10 +966,12 @@ button.ane-seg:checked {
   padding: 7px 14px;
   border-radius: 99px;
   font-size: 12px;
+  font-weight: 500;
   color: @ane_fg;
-  background-color: alpha(@ane_rim, 0.11);
-  border: 1px solid alpha(@ane_rim, 0.15);
-  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.22);
+  background-color: @ane_fill;
+  background-image: linear-gradient(180deg, alpha(@ane_rim, 0.05), alpha(@ane_rim, 0.0) 70%);
+  border: none;
+  box-shadow: inset 0 1px 0 0 alpha(@ane_rim, 0.20), inset 0 0 0 1px @ane_ring;
 }
 
 .ane-glass:not(.expanded) .ane-toast { margin-top: 2px; }
@@ -908,6 +985,8 @@ button.ane-seg:checked {
 /* ------------------------------------------------------------------ */
 
 scrolledwindow { background: none; }
+
+scrolledwindow > viewport { background: none; }
 
 scrolledwindow > scrollbar {
   background: none;

@@ -3,11 +3,13 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"image"
@@ -31,13 +33,16 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+	"unicode/utf8"
 	"unsafe"
 )
 
 const (
-	embedDim     = 1024
-	indexMagic   = "ANESP01\x00"
-	maxFileBytes = 25 * 1024 * 1024
+	embedDim          = 1024
+	indexMagic        = "ANESP01\x00"
+	maxFileBytes      = 25 * 1024 * 1024
+	maxIndexItems     = 500_000
+	maxIndexMetaBytes = 4 * 1024 * 1024
 )
 
 type IndexItem struct {
@@ -55,6 +60,32 @@ type IndexItem struct {
 	Mtime    int64     `json:"mtime"`
 	HasVec   bool      `json:"-"`
 	Vec      []float32 `json:"-"` // L2-normalized 1024-dim Clipstral embedding
+
+	// Pre-computed in-memory search fields (never serialized; immutable once in d.items)
+	titleLow    string
+	subLow      string
+	pathLow     string
+	snipLow     string
+	snipShort   string
+	snipSearch  string
+	isInstallRm bool
+	lowerReady  bool
+}
+
+func (it *IndexItem) prepareSearchFields() {
+	it.titleLow = strings.ToLower(it.Title)
+	it.subLow = strings.ToLower(it.Subtitle)
+	it.pathLow = strings.ToLower(it.Path)
+	it.snipLow = strings.ToLower(it.Snippet)
+	it.snipShort = trimSnippet(it.Snippet, 260)
+	it.snipSearch = trimSnippet(it.Snippet, 320)
+	it.isInstallRm = strings.HasPrefix(it.Path, "install.") || strings.HasPrefix(it.Path, "remove.")
+	it.lowerReady = true
+}
+
+type unitCacheEntry struct {
+	active    bool
+	checkedAt time.Time
 }
 
 type SearchResult struct {
@@ -101,15 +132,39 @@ type Daemon struct {
 	frecencyPath string
 	thumbDir     string
 	httpClient   *http.Client
+	queryClient  *http.Client
+	healthClient *http.Client
 
-	mu            sync.RWMutex
-	items         map[string]*IndexItem
+	mu    sync.RWMutex
+	items map[string]*IndexItem
+
+	indexSaveMu sync.Mutex
+
+	queryCacheMu  sync.Mutex
 	queryCache    map[string][]float32
 	queryCacheOrd []string
 
-	frecMu     sync.RWMutex
-	frecSaveMu sync.Mutex
-	frecency   map[string]FrecencyEntry
+	frecMu      sync.RWMutex
+	frecSaveMu  sync.Mutex
+	frecSchedMu sync.Mutex
+	frecDirty   bool
+	frecSaving  bool
+	frecency    map[string]FrecencyEntry
+
+	gameMu        sync.Mutex
+	gameRunning   bool
+	gameCheckedAt time.Time
+
+	envMu        sync.Mutex
+	cachedEnv    []string
+	envCheckedAt time.Time
+
+	unitMu    sync.Mutex
+	unitCache map[string]unitCacheEntry
+
+	whisperMu        sync.Mutex
+	whisperReady     bool
+	whisperCheckedAt time.Time
 
 	stateMu          sync.RWMutex
 	clipstralReady   bool
@@ -128,6 +183,11 @@ type Daemon struct {
 }
 
 func newDaemon(home, clipstralURL, sockPath, dataDir, thumbDir string) *Daemon {
+	tr := &http.Transport{
+		MaxIdleConns:        8,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     60 * time.Second,
+	}
 	return &Daemon{
 		home:         home,
 		clipstralURL: strings.TrimRight(clipstralURL, "/"),
@@ -135,10 +195,13 @@ func newDaemon(home, clipstralURL, sockPath, dataDir, thumbDir string) *Daemon {
 		indexPath:    filepath.Join(dataDir, "index.bin"),
 		frecencyPath: filepath.Join(dataDir, "frecency.json"),
 		thumbDir:     thumbDir,
-		httpClient:   &http.Client{Timeout: 60 * time.Second},
+		httpClient:   &http.Client{Timeout: 60 * time.Second, Transport: tr},
+		queryClient:  &http.Client{Timeout: 2 * time.Second, Transport: tr},
+		healthClient: &http.Client{Timeout: 2 * time.Second, Transport: tr},
 		items:        make(map[string]*IndexItem),
 		queryCache:   make(map[string][]float32),
 		frecency:     make(map[string]FrecencyEntry),
+		unitCache:    make(map[string]unitCacheEntry),
 		pendingPaths: make(map[string]bool),
 		reindexCh:    make(chan struct{}, 2),
 		fileEventCh:  make(chan string, 512),
@@ -167,7 +230,7 @@ func isGameRunning() bool {
 		comm := strings.ToLower(strings.TrimSpace(string(commB)))
 		switch comm {
 		case "fexinterpreter", "wine64-preload", "wine-preloader", "wineserver",
-			"sober", "gamescope", "cs2", "scpsl.exe", "reaper", "lutris-wrapper":
+			"sober", "cordial", "gamescope", "cs2", "scpsl.exe", "reaper", "lutris-wrapper":
 			return true
 		}
 		if strings.HasSuffix(comm, ".exe") {
@@ -196,6 +259,54 @@ func isGameRunning() bool {
 	return false
 }
 
+// refreshGameRunning scans /proc now and updates the cached status.
+func (d *Daemon) refreshGameRunning() bool {
+	running := isGameRunning()
+	d.gameMu.Lock()
+	d.gameRunning = running
+	d.gameCheckedAt = time.Now()
+	d.gameMu.Unlock()
+	return running
+}
+
+// isGameRunningCached returns the cached /proc game check (2s TTL, refreshed by the 5s ticker).
+func (d *Daemon) isGameRunningCached() bool {
+	d.gameMu.Lock()
+	if !d.gameCheckedAt.IsZero() && time.Since(d.gameCheckedAt) < 2*time.Second {
+		v := d.gameRunning
+		d.gameMu.Unlock()
+		return v
+	}
+	d.gameMu.Unlock()
+	return d.refreshGameRunning()
+}
+
+func (d *Daemon) invalidateUnitCache(unit string) {
+	d.unitMu.Lock()
+	delete(d.unitCache, unit)
+	d.unitMu.Unlock()
+}
+
+func (d *Daemon) unitActiveCached(unit string, ttl time.Duration) bool {
+	if d.disableSystemctl {
+		return false
+	}
+	if ttl > 0 {
+		d.unitMu.Lock()
+		if e, ok := d.unitCache[unit]; ok && time.Since(e.checkedAt) < ttl {
+			v := e.active
+			d.unitMu.Unlock()
+			return v
+		}
+		d.unitMu.Unlock()
+	}
+	active := unitActive(unit)
+	d.unitMu.Lock()
+	d.unitCache[unit] = unitCacheEntry{active: active, checkedAt: time.Now()}
+	d.unitMu.Unlock()
+	return active
+}
+
 func (d *Daemon) touchClipstral() {
 	d.stateMu.Lock()
 	d.lastUsed = time.Now()
@@ -211,6 +322,7 @@ func (d *Daemon) stopClipstral(reason string) {
 		return
 	}
 	if !unitActive("ane-clipstral.service") {
+		d.invalidateUnitCache("ane-clipstral.service")
 		d.stateMu.Lock()
 		d.clipstralReady = false
 		d.lastUsed = time.Time{}
@@ -218,7 +330,10 @@ func (d *Daemon) stopClipstral(reason string) {
 		return
 	}
 	log.Printf("ane-spotlightd: stopping ane-clipstral.service (%s)", reason)
-	_ = exec.Command("systemctl", "--user", "stop", "ane-clipstral.service").Run()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = exec.CommandContext(ctx, "systemctl", "--user", "stop", "ane-clipstral.service").Run()
+	cancel()
+	d.invalidateUnitCache("ane-clipstral.service")
 	d.stateMu.Lock()
 	d.clipstralReady = false
 	d.lastUsed = time.Time{}
@@ -230,7 +345,7 @@ func (d *Daemon) ensureClipstralAsync() {
 	if d.disableSystemctl {
 		return
 	}
-	if isGameRunning() {
+	if d.isGameRunningCached() {
 		d.stateMu.Lock()
 		d.gamePaused = true
 		d.stateMu.Unlock()
@@ -251,18 +366,22 @@ func (d *Daemon) ensureClipstralAsync() {
 			d.clipStarting = false
 			d.stateMu.Unlock()
 		}()
-		if isGameRunning() {
+		if d.refreshGameRunning() {
 			return
 		}
 		if !unitActive("ane-clipstral.service") {
 			log.Printf("ane-spotlightd: starting ane-clipstral.service on demand")
-			if err := exec.Command("systemctl", "--user", "start", "ane-clipstral.service").Run(); err != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			err := exec.CommandContext(ctx, "systemctl", "--user", "start", "ane-clipstral.service").Run()
+			cancel()
+			d.invalidateUnitCache("ane-clipstral.service")
+			if err != nil {
 				log.Printf("ane-spotlightd: start ane-clipstral failed: %v", err)
 				return
 			}
 		}
 		for i := 0; i < 20; i++ {
-			if isGameRunning() {
+			if d.refreshGameRunning() {
 				d.stopClipstral("game started during warmup")
 				return
 			}
@@ -278,9 +397,12 @@ func (d *Daemon) ensureClipstralAsync() {
 // ensureClipstralSync waits up to maxWait for on-demand Clipstral startup (aborts if game starts).
 func (d *Daemon) ensureClipstralSync(maxWait time.Duration) bool {
 	if d.disableSystemctl {
-		return false
+		if d.isGameRunningCached() {
+			return false
+		}
+		return d.checkClipstralHealth()
 	}
-	if isGameRunning() {
+	if d.refreshGameRunning() {
 		d.stopClipstral("game active")
 		return false
 	}
@@ -291,7 +413,7 @@ func (d *Daemon) ensureClipstralSync(maxWait time.Duration) bool {
 	d.ensureClipstralAsync()
 	deadline := time.Now().Add(maxWait)
 	for time.Now().Before(deadline) {
-		if isGameRunning() {
+		if d.refreshGameRunning() {
 			d.stopClipstral("game started")
 			return false
 		}
@@ -367,14 +489,30 @@ func dotProduct(a, b []float32) float64 {
 	if len(b) < n {
 		n = len(b)
 	}
-	var s float64
-	for i := 0; i < n; i++ {
+	if n == 0 {
+		return 0
+	}
+	_ = a[n-1]
+	_ = b[n-1]
+	var s0, s1, s2, s3 float64
+	i := 0
+	for ; i+3 < n; i += 4 {
+		s0 += float64(a[i]) * float64(b[i])
+		s1 += float64(a[i+1]) * float64(b[i+1])
+		s2 += float64(a[i+2]) * float64(b[i+2])
+		s3 += float64(a[i+3]) * float64(b[i+3])
+	}
+	s := (s0 + s1) + (s2 + s3)
+	for ; i < n; i++ {
 		s += float64(a[i]) * float64(b[i])
 	}
 	return s
 }
 
 func (d *Daemon) saveIndex() error {
+	d.indexSaveMu.Lock()
+	defer d.indexSaveMu.Unlock()
+
 	d.mu.RLock()
 	items := make([]*IndexItem, 0, len(d.items))
 	for _, it := range d.items {
@@ -386,10 +524,17 @@ func (d *Daemon) saveIndex() error {
 		return err
 	}
 	tmp := d.indexPath + ".tmp"
-	f, err := os.Create(tmp)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+
 	bw := bufio.NewWriterSize(f, 1<<20)
 	if _, err := bw.WriteString(indexMagic); err != nil {
 		f.Close()
@@ -436,10 +581,18 @@ func (d *Daemon) saveIndex() error {
 		f.Close()
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, d.indexPath)
+	if err := os.Rename(tmp, d.indexPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func (d *Daemon) loadIndex() {
@@ -457,11 +610,23 @@ func (d *Daemon) loadIndex() {
 	if err := binary.Read(br, binary.LittleEndian, &count); err != nil {
 		return
 	}
-	loaded := make(map[string]*IndexItem, count)
+	if count > maxIndexItems {
+		log.Printf("ane-spotlightd: ignoring corrupt index %s (count=%d > max)", d.indexPath, count)
+		return
+	}
+	initCap := int(count)
+	if initCap > 65536 {
+		initCap = 65536
+	}
+	loaded := make(map[string]*IndexItem, initCap)
 	var f16buf [embedDim * 2]byte
 	for i := uint32(0); i < count; i++ {
 		var mlen uint32
 		if err := binary.Read(br, binary.LittleEndian, &mlen); err != nil {
+			break
+		}
+		if mlen == 0 || mlen > maxIndexMetaBytes {
+			log.Printf("ane-spotlightd: stopping index load on invalid record size %d", mlen)
 			break
 		}
 		meta := make([]byte, mlen)
@@ -469,24 +634,32 @@ func (d *Daemon) loadIndex() {
 			break
 		}
 		var it IndexItem
-		if err := json.Unmarshal(meta, &it); err != nil {
-			continue
-		}
+		metaErr := json.Unmarshal(meta, &it)
 		has, err := br.ReadByte()
 		if err != nil {
+			break
+		}
+		if has != 0 && has != 1 {
+			log.Printf("ane-spotlightd: stopping index load on invalid vec flag %d", has)
 			break
 		}
 		if has == 1 {
 			if _, err := io.ReadFull(br, f16buf[:]); err != nil {
 				break
 			}
-			vec := make([]float32, embedDim)
-			for j := 0; j < embedDim; j++ {
-				vec[j] = f16ToF32(binary.LittleEndian.Uint16(f16buf[j*2:]))
+			if metaErr == nil {
+				vec := make([]float32, embedDim)
+				for j := 0; j < embedDim; j++ {
+					vec[j] = f16ToF32(binary.LittleEndian.Uint16(f16buf[j*2:]))
+				}
+				it.Vec = normalizeVec(vec)
+				it.HasVec = true
 			}
-			it.Vec = normalizeVec(vec)
-			it.HasVec = true
 		}
+		if metaErr != nil || it.ID == "" {
+			continue
+		}
+		it.prepareSearchFields()
 		loaded[it.ID] = &it
 	}
 	d.mu.Lock()
@@ -504,14 +677,14 @@ type embedResp struct {
 }
 
 func (d *Daemon) checkClipstralHealth() bool {
-	c := &http.Client{Timeout: 2 * time.Second}
-	resp, err := c.Get(d.clipstralURL + "/health")
+	resp, err := d.healthClient.Get(d.clipstralURL + "/health")
 	if err != nil {
 		d.stateMu.Lock()
 		d.clipstralReady = false
 		d.stateMu.Unlock()
 		return false
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
 	ok := resp.StatusCode == 200
 	d.stateMu.Lock()
@@ -520,7 +693,7 @@ func (d *Daemon) checkClipstralHealth() bool {
 	return ok
 }
 
-func (d *Daemon) callClipstral(payload map[string]any) ([][]float32, error) {
+func (d *Daemon) callClipstralWithClient(client *http.Client, payload map[string]any) ([][]float32, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -530,11 +703,13 @@ func (d *Daemon) callClipstral(payload map[string]any) ([][]float32, error) {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := d.httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		d.stateMu.Lock()
-		d.clipstralReady = false
-		d.stateMu.Unlock()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			d.stateMu.Lock()
+			d.clipstralReady = false
+			d.stateMu.Unlock()
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -558,6 +733,10 @@ func (d *Daemon) callClipstral(payload map[string]any) ([][]float32, error) {
 	return out, nil
 }
 
+func (d *Daemon) callClipstral(payload map[string]any) ([][]float32, error) {
+	return d.callClipstralWithClient(d.httpClient, payload)
+}
+
 func (d *Daemon) embedTexts(texts []string) ([][]float32, error) {
 	if len(texts) == 0 {
 		return nil, nil
@@ -570,17 +749,17 @@ func (d *Daemon) embedTexts(texts []string) ([][]float32, error) {
 
 func (d *Daemon) embedQuery(q string) ([]float32, bool) {
 	key := strings.TrimSpace(strings.ToLower(q))
-	if key == "" {
+	if key == "" || utf8.RuneCountInString(key) < 2 {
 		return nil, false
 	}
-	d.mu.RLock()
+	d.queryCacheMu.Lock()
 	if v, ok := d.queryCache[key]; ok {
-		d.mu.RUnlock()
+		d.queryCacheMu.Unlock()
 		return v, true
 	}
-	d.mu.RUnlock()
+	d.queryCacheMu.Unlock()
 
-	if isGameRunning() {
+	if d.isGameRunningCached() {
 		return nil, false
 	}
 	d.touchClipstral()
@@ -593,19 +772,24 @@ func (d *Daemon) embedQuery(q string) ([]float32, bool) {
 		return nil, false
 	}
 
-	vecs, err := d.embedTexts([]string{q})
+	vecs, err := d.callClipstralWithClient(d.queryClient, map[string]any{
+		"model": "mistral-multimodal-embed-1b",
+		"input": []string{q},
+	})
 	if err != nil || len(vecs) == 0 || len(vecs[0]) != embedDim {
 		return nil, false
 	}
-	d.mu.Lock()
-	if len(d.queryCacheOrd) >= 256 {
-		evict := d.queryCacheOrd[0]
-		d.queryCacheOrd = d.queryCacheOrd[1:]
-		delete(d.queryCache, evict)
+	d.queryCacheMu.Lock()
+	if _, exists := d.queryCache[key]; !exists {
+		if len(d.queryCacheOrd) >= 256 {
+			evict := d.queryCacheOrd[0]
+			d.queryCacheOrd = d.queryCacheOrd[1:]
+			delete(d.queryCache, evict)
+		}
+		d.queryCacheOrd = append(d.queryCacheOrd, key)
 	}
 	d.queryCache[key] = vecs[0]
-	d.queryCacheOrd = append(d.queryCacheOrd, key)
-	d.mu.Unlock()
+	d.queryCacheMu.Unlock()
 	return vecs[0], true
 }
 
@@ -646,18 +830,22 @@ func (d *Daemon) embedVideoFile(path string) ([]float32, string, error) {
 	defer os.RemoveAll(tmpDir)
 
 	// Extract up to 8 uniformly spaced keyframes quickly via ffmpeg
-	cmd := exec.Command("ffmpeg", "-v", "error", "-y", "-i", path,
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 30*time.Second)
+	cmd := exec.CommandContext(ctx1, "ffmpeg", "-v", "error", "-y", "-i", path,
 		"-vf", "fps=1/2,scale='min(448,iw)':-2", "-vframes", "8", "-q:v", "4",
 		filepath.Join(tmpDir, "f_%02d.jpg"))
 	_ = cmd.Run()
+	cancel1()
 
 	entries, _ := filepath.Glob(filepath.Join(tmpDir, "f_*.jpg"))
 	sort.Strings(entries)
 	if len(entries) == 0 {
 		// Fallback: single frame from start
-		_ = exec.Command("ffmpeg", "-v", "error", "-y", "-i", path,
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Second)
+		_ = exec.CommandContext(ctx2, "ffmpeg", "-v", "error", "-y", "-i", path,
 			"-vframes", "1", "-vf", "scale='min(448,iw)':-2", "-q:v", "4",
 			filepath.Join(tmpDir, "f_01.jpg")).Run()
+		cancel2()
 		entries, _ = filepath.Glob(filepath.Join(tmpDir, "f_*.jpg"))
 	}
 	if len(entries) == 0 {
@@ -706,8 +894,11 @@ func (d *Daemon) makeImageThumbAndBytes(path string) (string, []byte, error) {
 
 	ext := strings.ToLower(filepath.Ext(path))
 	if ext == ".webp" || ext == ".bmp" || ext == ".tiff" || ext == ".tif" || ext == ".heic" {
-		if err := exec.Command("ffmpeg", "-v", "error", "-y", "-i", path,
-			"-vf", "scale='min(448,iw)':-2", "-q:v", "3", thumbPath).Run(); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		err := exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-y", "-i", path,
+			"-vf", "scale='min(448,iw)':-2", "-q:v", "3", thumbPath).Run()
+		cancel()
+		if err != nil {
 			return "", nil, err
 		}
 		b, err := os.ReadFile(thumbPath)
@@ -722,8 +913,11 @@ func (d *Daemon) makeImageThumbAndBytes(path string) (string, []byte, error) {
 	f.Close()
 	if err != nil {
 		// Fallback to ffmpeg decode
-		if err2 := exec.Command("ffmpeg", "-v", "error", "-y", "-i", path,
-			"-vf", "scale='min(448,iw)':-2", "-q:v", "3", thumbPath).Run(); err2 != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		err2 := exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-y", "-i", path,
+			"-vf", "scale='min(448,iw)':-2", "-q:v", "3", thumbPath).Run()
+		cancel()
+		if err2 != nil {
 			return "", nil, err
 		}
 		b, err3 := os.ReadFile(thumbPath)
@@ -798,17 +992,57 @@ var (
 	}
 )
 
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		maxBytes--
+	}
+	return s[:maxBytes]
+}
+
+func isIgnoredTempName(name string) bool {
+	if name == "" || strings.HasPrefix(name, ".") || strings.HasSuffix(name, "~") {
+		return true
+	}
+	if strings.HasPrefix(name, "#") && strings.HasSuffix(name, "#") {
+		return true
+	}
+	lower := strings.ToLower(name)
+	for _, suf := range []string{".tmp", ".temp", ".swp", ".swo", ".swx", ".part", ".crdownload", ".download"} {
+		if strings.HasSuffix(lower, suf) {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *Daemon) watchedRoots() []string {
 	candidates := []string{
 		"Pictures", "Wallpapers", "Videos", "Documents",
 		"Downloads", "Desktop", "aurora-notes", "Projects", "Work", "Music",
 	}
+	seenReal := make(map[string]bool, len(candidates))
 	var out []string
 	for _, c := range candidates {
 		p := filepath.Join(d.home, c)
-		if fi, err := os.Stat(p); err == nil && fi.IsDir() {
-			out = append(out, p)
+		fi, err := os.Stat(p)
+		if err != nil || !fi.IsDir() {
+			continue
 		}
+		realP, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			realP = filepath.Clean(p)
+		}
+		if seenReal[realP] {
+			continue
+		}
+		seenReal[realP] = true
+		out = append(out, p)
 	}
 	return out
 }
@@ -819,6 +1053,16 @@ func (d *Daemon) appDirs() []string {
 		"/usr/local/share/applications",
 		"/usr/share/applications",
 	}
+}
+
+func (d *Daemon) isAppDirPath(path string) bool {
+	dir := filepath.Clean(filepath.Dir(path))
+	for _, ad := range d.appDirs() {
+		if dir == filepath.Clean(ad) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseDesktopFile(path string) *IndexItem {
@@ -881,7 +1125,7 @@ func parseDesktopFile(path string) *IndexItem {
 		sub = "Application"
 	}
 	snip := strings.TrimSpace(strings.Join([]string{name, generic, comment, strings.ReplaceAll(keywords, ";", " ")}, " · "))
-	return &IndexItem{
+	it := &IndexItem{
 		ID:       "app:" + filepath.Base(path),
 		Title:    name,
 		Subtitle: sub,
@@ -894,6 +1138,8 @@ func parseDesktopFile(path string) *IndexItem {
 		Size:     fi.Size(),
 		Mtime:    fi.ModTime().Unix(),
 	}
+	it.prepareSearchFields()
+	return it
 }
 
 func cleanExec(s string) string {
@@ -918,15 +1164,13 @@ func (d *Daemon) shortPath(p string) string {
 
 func extractDocText(path, ext string) string {
 	if ext == ".pdf" {
-		out, err := exec.Command("pdftotext", "-l", "6", path, "-").Output()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		out, err := exec.CommandContext(ctx, "pdftotext", "-l", "6", path, "-").Output()
+		cancel()
 		if err != nil {
 			return ""
 		}
-		s := strings.TrimSpace(string(out))
-		if len(s) > 2000 {
-			s = s[:2000]
-		}
-		return s
+		return truncateUTF8(strings.TrimSpace(string(out)), 2000)
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -942,11 +1186,7 @@ func extractDocText(path, ext string) string {
 			return ""
 		}
 	}
-	s := strings.TrimSpace(string(raw))
-	if len(s) > 1500 {
-		s = s[:1500]
-	}
-	return s
+	return truncateUTF8(strings.TrimSpace(string(raw)), 1500)
 }
 
 func (d *Daemon) inspectFile(path string) *IndexItem {
@@ -955,16 +1195,23 @@ func (d *Daemon) inspectFile(path string) *IndexItem {
 		return nil
 	}
 	name := filepath.Base(path)
-	if strings.HasPrefix(name, ".") {
+	if isIgnoredTempName(name) {
 		return nil
 	}
 	ext := strings.ToLower(filepath.Ext(name))
 	if ext == ".desktop" {
-		return parseDesktopFile(path)
+		// Only parse .desktop launchers inside standard application directories or ~/Desktop
+		// so source-repo or downloaded .desktop files never hijack/duplicate app:* IDs.
+		dirClean := filepath.Clean(filepath.Dir(path))
+		desktopDir := filepath.Clean(filepath.Join(d.home, "Desktop"))
+		if d.isAppDirPath(path) || dirClean == desktopDir {
+			return parseDesktopFile(path)
+		}
 	}
 	dir := d.shortPath(filepath.Dir(path))
+	var it *IndexItem
 	if mime, ok := imageExts[ext]; ok && fi.Size() <= maxFileBytes {
-		return &IndexItem{
+		it = &IndexItem{
 			ID:       path,
 			Title:    name,
 			Subtitle: fmt.Sprintf("%s · %s", dir, humanSize(fi.Size())),
@@ -974,9 +1221,8 @@ func (d *Daemon) inspectFile(path string) *IndexItem {
 			Size:     fi.Size(),
 			Mtime:    fi.ModTime().Unix(),
 		}
-	}
-	if mime, ok := videoExts[ext]; ok {
-		return &IndexItem{
+	} else if mime, ok := videoExts[ext]; ok {
+		it = &IndexItem{
 			ID:       path,
 			Title:    name,
 			Subtitle: fmt.Sprintf("%s · %s", dir, humanSize(fi.Size())),
@@ -986,10 +1232,9 @@ func (d *Daemon) inspectFile(path string) *IndexItem {
 			Size:     fi.Size(),
 			Mtime:    fi.ModTime().Unix(),
 		}
-	}
-	if mime, ok := docExts[ext]; ok && fi.Size() <= 20*1024*1024 {
+	} else if mime, ok := docExts[ext]; ok && fi.Size() <= 20*1024*1024 {
 		snip := extractDocText(path, ext)
-		return &IndexItem{
+		it = &IndexItem{
 			ID:       path,
 			Title:    name,
 			Subtitle: fmt.Sprintf("%s · %s", dir, humanSize(fi.Size())),
@@ -1000,17 +1245,20 @@ func (d *Daemon) inspectFile(path string) *IndexItem {
 			Size:     fi.Size(),
 			Mtime:    fi.ModTime().Unix(),
 		}
+	} else {
+		it = &IndexItem{
+			ID:       path,
+			Title:    name,
+			Subtitle: fmt.Sprintf("%s · %s", dir, humanSize(fi.Size())),
+			Path:     path,
+			Category: "files",
+			Mime:     "application/octet-stream",
+			Size:     fi.Size(),
+			Mtime:    fi.ModTime().Unix(),
+		}
 	}
-	return &IndexItem{
-		ID:       path,
-		Title:    name,
-		Subtitle: fmt.Sprintf("%s · %s", dir, humanSize(fi.Size())),
-		Path:     path,
-		Category: "files",
-		Mime:     "application/octet-stream",
-		Size:     fi.Size(),
-		Mtime:    fi.ModTime().Unix(),
-	}
+	it.prepareSearchFields()
+	return it
 }
 
 func humanSize(n int64) string {
@@ -1389,7 +1637,7 @@ func loadOmarchyCommands(defaultPath, extPath string) []*IndexItem {
 		}
 		snippet := strings.Join(uniq, " · ")
 
-		out = append(out, &IndexItem{
+		it := &IndexItem{
 			ID:       "cmd:" + id,
 			Title:    title,
 			Subtitle: subtitle,
@@ -1401,7 +1649,9 @@ func loadOmarchyCommands(defaultPath, extPath string) []*IndexItem {
 			Exec:     action,
 			Size:     int64(len(title) + len(subtitle) + len(snippet) + len(action)),
 			Mtime:    maxMtime,
-		})
+		}
+		it.prepareSearchFields()
+		out = append(out, it)
 	}
 	return out
 }
@@ -1409,6 +1659,17 @@ func loadOmarchyCommands(defaultPath, extPath string) []*IndexItem {
 func (d *Daemon) omarchyMenuPaths() (string, string) {
 	return "/usr/share/omarchy/default/omarchy/omarchy-menu.jsonc",
 		filepath.Join(d.home, ".config/omarchy/extensions/omarchy-menu.jsonc")
+}
+
+// itemMatchesCached reports whether a freshly scanned item can reuse a cached embedding.
+func itemMatchesCached(prev, cur *IndexItem) bool {
+	return prev != nil &&
+		prev.HasVec &&
+		len(prev.Vec) == embedDim &&
+		prev.Mtime == cur.Mtime &&
+		prev.Size == cur.Size &&
+		prev.Title == cur.Title &&
+		prev.Exec == cur.Exec
 }
 
 // --- Full + Incremental Indexing ---
@@ -1434,8 +1695,7 @@ func (d *Daemon) scanAll() {
 	seen := make(map[string]bool)
 	var discovered []*IndexItem
 
-	// 1. Desktop applications (user ~/.local overrides system /usr/share)
-	seenAppIDs := make(map[string]bool)
+	// 1. Desktop applications (user ~/.local overrides /usr/local overrides /usr/share)
 	for _, dir := range d.appDirs() {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -1446,11 +1706,10 @@ func (d *Daemon) scanAll() {
 				continue
 			}
 			id := "app:" + e.Name()
-			if seenAppIDs[id] {
+			if seen[id] {
 				continue
 			}
 			if it := parseDesktopFile(filepath.Join(dir, e.Name())); it != nil {
-				seenAppIDs[id] = true
 				seen[it.ID] = true
 				discovered = append(discovered, it)
 			}
@@ -1460,6 +1719,9 @@ func (d *Daemon) scanAll() {
 	// 1b. Omarchy Super+Space menu commands (default + user extensions)
 	defaultMenu, extMenu := d.omarchyMenuPaths()
 	for _, it := range loadOmarchyCommands(defaultMenu, extMenu) {
+		if seen[it.ID] {
+			continue
+		}
 		seen[it.ID] = true
 		discovered = append(discovered, it)
 	}
@@ -1478,6 +1740,9 @@ func (d *Daemon) scanAll() {
 				return nil
 			}
 			if it := d.inspectFile(p); it != nil {
+				if seen[it.ID] {
+					return nil
+				}
 				seen[it.ID] = true
 				discovered = append(discovered, it)
 			}
@@ -1485,16 +1750,28 @@ func (d *Daemon) scanAll() {
 		})
 	}
 
-	// Merge metadata immediately so lexical/fuzzy search works even before vectors finish
-	var toEmbed []*IndexItem
-	d.mu.Lock()
-	for id := range d.items {
+	// Snapshot previous items outside the write lock so thumb os.Stat never blocks searches.
+	d.mu.RLock()
+	prevItems := make(map[string]*IndexItem, len(d.items))
+	for id, it := range d.items {
+		prevItems[id] = it
+	}
+	d.mu.RUnlock()
+
+	removed := 0
+	for id := range prevItems {
 		if !seen[id] {
-			delete(d.items, id)
+			removed++
 		}
 	}
+
+	newItems := make(map[string]*IndexItem, len(discovered))
+	var toEmbed []*IndexItem
 	for _, it := range discovered {
-		if prev, ok := d.items[it.ID]; ok && prev.Mtime == it.Mtime && prev.Size == it.Size && prev.Title == it.Title && prev.Exec == it.Exec && prev.HasVec {
+		if !it.lowerReady {
+			it.prepareSearchFields()
+		}
+		if prev := prevItems[it.ID]; itemMatchesCached(prev, it) {
 			// Keep existing embedding & thumb
 			if prev.Thumb != "" {
 				if _, err := os.Stat(prev.Thumb); err == nil {
@@ -1503,20 +1780,29 @@ func (d *Daemon) scanAll() {
 			}
 			it.HasVec = true
 			it.Vec = prev.Vec
-			d.items[it.ID] = it
+			newItems[it.ID] = it
 		} else {
-			d.items[it.ID] = it
+			newItems[it.ID] = it
 			toEmbed = append(toEmbed, it)
 		}
 	}
+
+	// Publish metadata immediately so lexical/fuzzy search works even before vectors finish.
+	d.mu.Lock()
+	d.items = newItems
 	d.mu.Unlock()
 
 	if len(toEmbed) == 0 {
+		if removed > 0 {
+			if err := d.saveIndex(); err != nil {
+				log.Printf("ane-spotlightd: saveIndex error after pruning %d removed items: %v", removed, err)
+			}
+		}
 		log.Printf("ane-spotlightd: index up to date (%d items)", len(discovered))
 		return
 	}
 
-	if isGameRunning() {
+	if d.isGameRunningCached() {
 		log.Printf("ane-spotlightd: game active; deferring %d Clipstral embeddings until idle", len(toEmbed))
 		return
 	}
@@ -1531,7 +1817,15 @@ func (d *Daemon) scanAll() {
 	d.indexDone = 0
 	d.stateMu.Unlock()
 
-	log.Printf("ane-spotlightd: embedding %d new/changed items with Clipstral (ANE+Vulkan)...", len(toEmbed))
+	sampleCount := len(toEmbed)
+	if sampleCount > 5 {
+		sampleCount = 5
+	}
+	samples := make([]string, sampleCount)
+	for i := 0; i < sampleCount; i++ {
+		samples[i] = toEmbed[i].Category + ":" + toEmbed[i].Title
+	}
+	log.Printf("ane-spotlightd: embedding %d new/changed items (%s) with Clipstral (ANE+Vulkan)...", len(toEmbed), strings.Join(samples, ", "))
 	t0 := time.Now()
 
 	// Partition into text-like (batchable!) vs images vs videos
@@ -1545,10 +1839,22 @@ func (d *Daemon) scanAll() {
 		}
 	}
 
+	publishVec := func(it *IndexItem, vec []float32, thumb string) {
+		updated := *it
+		updated.Vec = vec
+		updated.HasVec = true
+		if thumb != "" {
+			updated.Thumb = thumb
+		}
+		d.mu.Lock()
+		d.items[updated.ID] = &updated
+		d.mu.Unlock()
+	}
+
 	// Batch-embed apps/docs/files in chunks of 16
 	const batchSz = 16
 	for i := 0; i < len(textBatch); i += batchSz {
-		if isGameRunning() {
+		if d.isGameRunningCached() {
 			log.Printf("ane-spotlightd: game detected mid-index; pausing Clipstral immediately")
 			d.stopClipstral("game started mid-index")
 			_ = d.saveIndex()
@@ -1573,14 +1879,28 @@ func (d *Daemon) scanAll() {
 			d.mu.Lock()
 			for j, it := range chunk {
 				if len(vecs[j]) == embedDim {
-					it.Vec = vecs[j]
-					it.HasVec = true
-					d.items[it.ID] = it
+					updated := *it
+					updated.Vec = vecs[j]
+					updated.HasVec = true
+					d.items[updated.ID] = &updated
 				}
 			}
 			d.mu.Unlock()
 		} else if err != nil {
 			log.Printf("ane-spotlightd: text batch embed error: %v", err)
+			// If Clipstral is still healthy, isolate any bad item by retrying individually.
+			if len(chunk) > 1 && d.checkClipstralHealth() {
+				for j, it := range chunk {
+					if d.isGameRunningCached() {
+						d.stopClipstral("game started mid-index")
+						_ = d.saveIndex()
+						return
+					}
+					if one, err2 := d.embedTexts([]string{inputs[j]}); err2 == nil && len(one) == 1 && len(one[0]) == embedDim {
+						publishVec(it, one[0], "")
+					}
+				}
+			}
 		}
 		d.stateMu.Lock()
 		d.indexDone += len(chunk)
@@ -1589,7 +1909,7 @@ func (d *Daemon) scanAll() {
 
 	// Embed images & videos individually (with thumbnail caching)
 	for idx, it := range mediaItems {
-		if isGameRunning() {
+		if d.isGameRunningCached() {
 			log.Printf("ane-spotlightd: game detected mid-media-index; pausing Clipstral immediately")
 			d.stopClipstral("game started mid-index")
 			_ = d.saveIndex()
@@ -1609,21 +1929,11 @@ func (d *Daemon) scanAll() {
 			vec, thumb, err = d.embedVideoFile(it.Path)
 		}
 		if err == nil && len(vec) == embedDim {
-			d.mu.Lock()
-			it.Vec = vec
-			it.Thumb = thumb
-			it.HasVec = true
-			d.items[it.ID] = it
-			d.mu.Unlock()
+			publishVec(it, vec, thumb)
 		} else if err != nil {
 			// Fallback: embed filename + folder so it's still semantically searchable
-			if vecs, err2 := d.embedTexts([]string{buildTextEmbedInput(it)}); err2 == nil && len(vecs) == 1 {
-				d.mu.Lock()
-				it.Vec = vecs[0]
-				it.Thumb = thumb
-				it.HasVec = true
-				d.items[it.ID] = it
-				d.mu.Unlock()
+			if vecs, err2 := d.embedTexts([]string{buildTextEmbedInput(it)}); err2 == nil && len(vecs) == 1 && len(vecs[0]) == embedDim {
+				publishVec(it, vecs[0], thumb)
 			}
 		}
 		d.stateMu.Lock()
@@ -1649,82 +1959,109 @@ func buildTextEmbedInput(it *IndexItem) string {
 	}
 	if it.Snippet != "" {
 		b.WriteString("\n")
-		snip := it.Snippet
-		if len(snip) > 900 {
-			snip = snip[:900]
-		}
-		b.WriteString(snip)
+		b.WriteString(truncateUTF8(it.Snippet, 900))
 	}
 	return b.String()
 }
 
-func (d *Daemon) indexSinglePath(path string) {
-	if filepath.Base(path) == "omarchy-menu.jsonc" {
+func (d *Daemon) indexSinglePathNoSave(path string) bool {
+	base := filepath.Base(path)
+	if base == "omarchy-menu.jsonc" {
 		select {
 		case d.reindexCh <- struct{}{}:
 		default:
 		}
-		return
+		return false
+	}
+	if isIgnoredTempName(base) {
+		return false
 	}
 	fi, err := os.Stat(path)
 	if err != nil {
-		// Deleted
+		// Deleted: remove only entries actually backed by this path.
+		removed := false
 		d.mu.Lock()
-		delete(d.items, path)
-		delete(d.items, "app:"+filepath.Base(path))
+		if _, ok := d.items[path]; ok {
+			delete(d.items, path)
+			removed = true
+		}
+		appID := "app:" + base
+		if prev, ok := d.items[appID]; ok && prev.Path == path {
+			delete(d.items, appID)
+			removed = true
+		}
 		d.mu.Unlock()
-		_ = d.saveIndex()
-		return
+		return removed
 	}
 	if fi.IsDir() {
-		return
+		return false
 	}
 	it := d.inspectFile(path)
 	if it == nil {
-		return
+		return false
 	}
 	d.mu.Lock()
+	prev := d.items[it.ID]
+	// Never let a ~/Desktop shortcut clobber an installed app from appDirs().
+	if prev != nil && it.Category == "apps" && prev.Path != it.Path && d.isAppDirPath(prev.Path) && !d.isAppDirPath(it.Path) {
+		d.mu.Unlock()
+		return false
+	}
+	// If metadata matches an already-embedded entry, skip re-embedding and don't wake Clipstral.
+	if itemMatchesCached(prev, it) {
+		d.mu.Unlock()
+		return false
+	}
 	d.items[it.ID] = it
 	d.mu.Unlock()
 
-	if isGameRunning() {
+	if d.isGameRunningCached() {
 		d.pendingMu.Lock()
 		d.pendingPaths[path] = true
 		d.pendingMu.Unlock()
-		return
+		return true
 	}
 	if !d.ensureClipstralSync(20 * time.Second) {
-		return
+		return true
 	}
 	switch it.Category {
 	case "images":
-		if vec, thumb, err := d.embedImageFile(it.Path); err == nil {
+		if vec, thumb, err := d.embedImageFile(it.Path); err == nil && len(vec) == embedDim {
+			updated := *it
+			updated.Vec = vec
+			updated.Thumb = thumb
+			updated.HasVec = true
 			d.mu.Lock()
-			it.Vec = vec
-			it.Thumb = thumb
-			it.HasVec = true
-			d.items[it.ID] = it
+			d.items[updated.ID] = &updated
 			d.mu.Unlock()
 		}
 	case "videos":
-		if vec, thumb, err := d.embedVideoFile(it.Path); err == nil {
+		if vec, thumb, err := d.embedVideoFile(it.Path); err == nil && len(vec) == embedDim {
+			updated := *it
+			updated.Vec = vec
+			updated.Thumb = thumb
+			updated.HasVec = true
 			d.mu.Lock()
-			it.Vec = vec
-			it.Thumb = thumb
-			it.HasVec = true
-			d.items[it.ID] = it
+			d.items[updated.ID] = &updated
 			d.mu.Unlock()
 		}
 	default:
-		if vecs, err := d.embedTexts([]string{buildTextEmbedInput(it)}); err == nil && len(vecs) == 1 {
+		if vecs, err := d.embedTexts([]string{buildTextEmbedInput(it)}); err == nil && len(vecs) == 1 && len(vecs[0]) == embedDim {
+			updated := *it
+			updated.Vec = vecs[0]
+			updated.HasVec = true
 			d.mu.Lock()
-			it.Vec = vecs[0]
-			it.HasVec = true
-			d.items[it.ID] = it
+			d.items[updated.ID] = &updated
 			d.mu.Unlock()
 		}
 	}
-	_ = d.saveIndex()
+	return true
+}
+
+func (d *Daemon) indexSinglePath(path string) {
+	if d.indexSinglePathNoSave(path) {
+		_ = d.saveIndex()
+	}
 }
 
 // --- Pure stdlib Linux inotify real-time watcher ---
@@ -1744,22 +2081,34 @@ func (d *Daemon) runInotifyWatcher() {
 			wdToDir[int32(wd)] = dir
 		}
 	}
+	addWatchTree := func(root string, queueFiles bool) {
+		_ = filepath.WalkDir(root, func(p string, de os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if de.IsDir() {
+				if p != root && (strings.HasPrefix(de.Name(), ".") || skipDirs[de.Name()]) {
+					return filepath.SkipDir
+				}
+				addWatch(p)
+				return nil
+			}
+			if queueFiles && !isIgnoredTempName(de.Name()) {
+				select {
+				case d.fileEventCh <- p:
+				default:
+				}
+			}
+			return nil
+		})
+	}
 	watchDirs := append(d.watchedRoots(), filepath.Join(d.home, ".local/share/applications"))
 	extDir := filepath.Join(d.home, ".config/omarchy/extensions")
 	if fi, err := os.Stat(extDir); err == nil && fi.IsDir() {
 		watchDirs = append(watchDirs, extDir)
 	}
 	for _, root := range watchDirs {
-		_ = filepath.WalkDir(root, func(p string, de os.DirEntry, err error) error {
-			if err != nil || !de.IsDir() {
-				return nil
-			}
-			if p != root && (strings.HasPrefix(de.Name(), ".") || skipDirs[de.Name()]) {
-				return filepath.SkipDir
-			}
-			addWatch(p)
-			return nil
-		})
+		addWatchTree(root, false)
 	}
 	log.Printf("ane-spotlightd: watching %d directories via inotify", len(wdToDir))
 
@@ -1767,6 +2116,12 @@ func (d *Daemon) runInotifyWatcher() {
 	for {
 		n, err := syscall.Read(fd, buf)
 		if err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			if errors.Is(err, syscall.EBADF) {
+				return
+			}
 			time.Sleep(500 * time.Millisecond)
 			continue
 		}
@@ -1774,20 +2129,36 @@ func (d *Daemon) runInotifyWatcher() {
 		for off+syscall.SizeofInotifyEvent <= n {
 			ev := (*syscall.InotifyEvent)(unsafe.Pointer(&buf[off]))
 			nameLen := int(ev.Len)
+			if nameLen < 0 || off+syscall.SizeofInotifyEvent+nameLen > n {
+				break
+			}
 			var name string
-			if nameLen > 0 && off+syscall.SizeofInotifyEvent+nameLen <= n {
+			if nameLen > 0 {
 				raw := buf[off+syscall.SizeofInotifyEvent : off+syscall.SizeofInotifyEvent+nameLen]
 				name = strings.TrimRight(string(raw), "\x00")
 			}
 			off += syscall.SizeofInotifyEvent + nameLen
+
+			if (ev.Mask & syscall.IN_Q_OVERFLOW) != 0 {
+				log.Printf("ane-spotlightd: inotify queue overflow; scheduling reindex")
+				select {
+				case d.reindexCh <- struct{}{}:
+				default:
+				}
+				continue
+			}
+			if (ev.Mask & syscall.IN_IGNORED) != 0 {
+				delete(wdToDir, ev.Wd)
+				continue
+			}
 			dir, ok := wdToDir[ev.Wd]
-			if !ok || name == "" || strings.HasPrefix(name, ".") {
+			if !ok || name == "" || isIgnoredTempName(name) {
 				continue
 			}
 			full := filepath.Join(dir, name)
-			if (ev.Mask&syscall.IN_ISDIR) != 0 && (ev.Mask&syscall.IN_CREATE) != 0 {
+			if (ev.Mask&syscall.IN_ISDIR) != 0 && (ev.Mask&(syscall.IN_CREATE|syscall.IN_MOVED_TO)) != 0 {
 				if !skipDirs[name] {
-					addWatch(full)
+					addWatchTree(full, true)
 				}
 				continue
 			}
@@ -1836,16 +2207,59 @@ func (d *Daemon) saveFrecency() error {
 		return err
 	}
 	tmp := d.frecencyPath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, d.frecencyPath)
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, d.frecencyPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
+// saveFrecencyAsync coalesces bursts of launch updates into a single background writer.
 func (d *Daemon) saveFrecencyAsync() {
+	d.frecSchedMu.Lock()
+	d.frecDirty = true
+	if d.frecSaving {
+		d.frecSchedMu.Unlock()
+		return
+	}
+	d.frecSaving = true
+	d.frecSchedMu.Unlock()
+
 	go func() {
-		if err := d.saveFrecency(); err != nil {
-			log.Printf("ane-spotlightd: saveFrecency error: %v", err)
+		for {
+			d.frecSchedMu.Lock()
+			d.frecDirty = false
+			d.frecSchedMu.Unlock()
+
+			if err := d.saveFrecency(); err != nil {
+				log.Printf("ane-spotlightd: saveFrecency error: %v", err)
+			}
+
+			d.frecSchedMu.Lock()
+			if !d.frecDirty {
+				d.frecSaving = false
+				d.frecSchedMu.Unlock()
+				return
+			}
+			d.frecSchedMu.Unlock()
 		}
 	}()
 }
@@ -2142,10 +2556,6 @@ func (p *calcParser) parseAddSub() (float64, bool) {
 	return left, true
 }
 
-func canStartUnary(k calcTokKind) bool {
-	return k == tokNum || k == tokIdent || k == tokLParen || k == tokPlus || k == tokMinus
-}
-
 func (p *calcParser) parseMulDiv() (float64, bool) {
 	left, ok := p.parseUnary()
 	if !ok {
@@ -2173,8 +2583,9 @@ func (p *calcParser) parseMulDiv() (float64, bool) {
 		case tokMod:
 			p.next()
 			p.hasBinaryOp = true
-			// Support postfix percent (e.g. "50%") when not followed by a right-hand operand
-			if !canStartUnary(p.peek().kind) {
+			// Support postfix percent (e.g. "50%", "50% + 25%") when not followed by a value operand.
+			nextKind := p.peek().kind
+			if nextKind != tokNum && nextKind != tokIdent && nextKind != tokLParen {
 				left /= 100.0
 			} else {
 				right, ok := p.parseUnary()
@@ -2535,6 +2946,18 @@ func evalCalculator(query string) *SearchResult {
 	if expr == "" || len(expr) > 200 {
 		return nil
 	}
+	// Fast reject plain word queries with no digits or math operators.
+	hasMathHint := false
+	for i := 0; i < len(expr); i++ {
+		c := expr[i]
+		if (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '^' || c == '(' {
+			hasMathHint = true
+			break
+		}
+	}
+	if !hasMathHint {
+		return nil
+	}
 
 	makeResult := func(title, raw string) *SearchResult {
 		return &SearchResult{
@@ -2552,84 +2975,88 @@ func evalCalculator(query string) *SearchResult {
 	}
 
 	// 1. Base / Unit conversions: "<expr> [unit] (to|in) <target>"
-	if left, right, ok := splitLastConversion(expr); ok {
-		rightL := strings.ToLower(right)
-		// 1a. Base conversion (hex/dec/bin/oct)
-		switch rightL {
-		case "hex", "hexadecimal", "dec", "decimal", "bin", "binary", "oct", "octal":
-			val, ok := evalMathExpr(left, false)
-			if !ok || math.Abs(val-math.Round(val)) > 1e-9 || math.Abs(val) > 9e15 {
-				return nil
-			}
-			iv := int64(math.Round(val))
-			neg := iv < 0
-			abs := uint64(iv)
-			if neg {
-				abs = uint64(-iv)
-			}
-			prefix := ""
-			if neg {
-				prefix = "-"
-			}
+	if strings.IndexByte(expr, ' ') > 0 {
+		if left, right, ok := splitLastConversion(expr); ok {
+			rightL := strings.ToLower(right)
+			// 1a. Base conversion (hex/dec/bin/oct)
 			switch rightL {
-			case "hex", "hexadecimal":
-				ans := prefix + "0x" + strconv.FormatUint(abs, 16)
-				return makeResult(ans, ans)
-			case "bin", "binary":
-				ans := prefix + "0b" + strconv.FormatUint(abs, 2)
-				return makeResult(ans, ans)
-			case "oct", "octal":
-				ans := prefix + "0o" + strconv.FormatUint(abs, 8)
-				return makeResult(ans, ans)
-			case "dec", "decimal":
-				raw := strconv.FormatInt(iv, 10)
-				return makeResult(addThousandsCommas(raw), raw)
+			case "hex", "hexadecimal", "dec", "decimal", "bin", "binary", "oct", "octal":
+				val, ok := evalMathExpr(left, false)
+				if !ok || math.Abs(val-math.Round(val)) > 1e-9 || math.Abs(val) > 9e15 {
+					return nil
+				}
+				iv := int64(math.Round(val))
+				neg := iv < 0
+				abs := uint64(iv)
+				if neg {
+					abs = uint64(-iv)
+				}
+				prefix := ""
+				if neg {
+					prefix = "-"
+				}
+				switch rightL {
+				case "hex", "hexadecimal":
+					ans := prefix + "0x" + strconv.FormatUint(abs, 16)
+					return makeResult(ans, ans)
+				case "bin", "binary":
+					ans := prefix + "0b" + strconv.FormatUint(abs, 2)
+					return makeResult(ans, ans)
+				case "oct", "octal":
+					ans := prefix + "0o" + strconv.FormatUint(abs, 8)
+					return makeResult(ans, ans)
+				case "dec", "decimal":
+					raw := strconv.FormatInt(iv, 10)
+					return makeResult(addThousandsCommas(raw), raw)
+				}
 			}
-		}
 
-		// 1b. Unit conversion
-		if toU, ok := calcUnits[rightL]; ok {
-			m := trailingUnitRe.FindStringSubmatch(left)
-			if len(m) == 3 {
-				exprPart := strings.TrimSpace(m[1])
-				fromKey := strings.ToLower(m[2])
-				if fromU, ok := calcUnits[fromKey]; ok && fromU.kind == toU.kind && exprPart != "" {
-					val, ok := evalMathExpr(exprPart, false)
-					if !ok {
-						return nil
-					}
-					var converted float64
-					if fromU.kind == "temp" {
-						converted, ok = convertTemp(val, fromU.label, toU.label)
+			// 1b. Unit conversion
+			if toU, ok := calcUnits[rightL]; ok {
+				m := trailingUnitRe.FindStringSubmatch(left)
+				if len(m) == 3 {
+					exprPart := strings.TrimSpace(m[1])
+					fromKey := strings.ToLower(m[2])
+					if fromU, ok := calcUnits[fromKey]; ok && fromU.kind == toU.kind && exprPart != "" {
+						val, ok := evalMathExpr(exprPart, false)
 						if !ok {
 							return nil
 						}
-					} else {
-						converted = val * fromU.factor / toU.factor
+						var converted float64
+						if fromU.kind == "temp" {
+							converted, ok = convertTemp(val, fromU.label, toU.label)
+							if !ok {
+								return nil
+							}
+						} else {
+							converted = val * fromU.factor / toU.factor
+						}
+						if math.IsNaN(converted) || math.IsInf(converted, 0) {
+							return nil
+						}
+						disp, raw := formatCalcNumber(converted, 4)
+						return makeResult(disp+" "+toU.label, raw)
 					}
-					if math.IsNaN(converted) || math.IsInf(converted, 0) {
-						return nil
-					}
-					disp, raw := formatCalcNumber(converted, 4)
-					return makeResult(disp+" "+toU.label, raw)
 				}
 			}
+			return nil
 		}
-		return nil
 	}
 
 	// 2. Percentage expression: "<lhs>% of <rhs>"
-	if m := pctOfRe.FindStringSubmatch(expr); len(m) == 3 {
-		lhs, ok1 := evalMathExpr(strings.TrimSpace(m[1]), false)
-		rhs, ok2 := evalMathExpr(strings.TrimSpace(m[2]), false)
-		if ok1 && ok2 {
-			val := (lhs / 100.0) * rhs
-			if !math.IsNaN(val) && !math.IsInf(val, 0) {
-				disp, raw := formatCalcNumber(val, 6)
-				return makeResult(disp, raw)
+	if strings.IndexByte(expr, '%') >= 0 {
+		if m := pctOfRe.FindStringSubmatch(expr); len(m) == 3 {
+			lhs, ok1 := evalMathExpr(strings.TrimSpace(m[1]), false)
+			rhs, ok2 := evalMathExpr(strings.TrimSpace(m[2]), false)
+			if ok1 && ok2 {
+				val := (lhs / 100.0) * rhs
+				if !math.IsNaN(val) && !math.IsInf(val, 0) {
+					disp, raw := formatCalcNumber(val, 6)
+					return makeResult(disp, raw)
+				}
 			}
+			return nil
 		}
-		return nil
 	}
 
 	// 3. General math expression (rejects plain single decimal numbers like "2026")
@@ -2741,9 +3168,22 @@ func parseDirectURL(q string) (string, bool) {
 	return candidate, true
 }
 
+type webEngineSpec struct {
+	id     string
+	name   string
+	urlFmt string
+}
+
+var webEngines = map[string]webEngineSpec{
+	"g":    {id: "web:google", name: "Google", urlFmt: "https://www.google.com/search?q=%s"},
+	"yt":   {id: "web:youtube", name: "YouTube", urlFmt: "https://www.youtube.com/results?search_query=%s"},
+	"gh":   {id: "web:github", name: "GitHub", urlFmt: "https://github.com/search?q=%s"},
+	"wiki": {id: "web:wikipedia", name: "Wikipedia", urlFmt: "https://en.wikipedia.org/w/index.php?search=%s"},
+}
+
 func evalWebQuery(query string) *SearchResult {
 	q := strings.TrimSpace(query)
-	if q == "" {
+	if q == "" || !strings.ContainsAny(q, " .:/") {
 		return nil
 	}
 
@@ -2752,18 +3192,7 @@ func evalWebQuery(query string) *SearchResult {
 		prefix := strings.ToLower(q[:sp])
 		term := strings.TrimSpace(q[sp+1:])
 		if term != "" {
-			type engineSpec struct {
-				id     string
-				name   string
-				urlFmt string
-			}
-			engines := map[string]engineSpec{
-				"g":    {id: "web:google", name: "Google", urlFmt: "https://www.google.com/search?q=%s"},
-				"yt":   {id: "web:youtube", name: "YouTube", urlFmt: "https://www.youtube.com/results?search_query=%s"},
-				"gh":   {id: "web:github", name: "GitHub", urlFmt: "https://github.com/search?q=%s"},
-				"wiki": {id: "web:wikipedia", name: "Wikipedia", urlFmt: "https://en.wikipedia.org/w/index.php?search=%s"},
-			}
-			if eng, ok := engines[prefix]; ok {
+			if eng, ok := webEngines[prefix]; ok {
 				safeURL := fmt.Sprintf(eng.urlFmt, url.QueryEscape(term))
 				return &SearchResult{
 					ID:          eng.id,
@@ -2813,12 +3242,79 @@ var quickActionPriority = map[string]float64{
 	"cmd:omarchy.classic-menu":       0.03,
 }
 
+type scoredCand struct {
+	it          *IndexItem
+	score       float64
+	semNorm     float64
+	lex         float64
+	fBoost      float64
+	emptyReason string
+}
+
+func candBetter(a, b scoredCand) bool {
+	if a.score != b.score {
+		return a.score > b.score
+	}
+	if a.it.Mtime != b.it.Mtime {
+		return a.it.Mtime > b.it.Mtime
+	}
+	return a.it.Title < b.it.Title
+}
+
+// siftDownWorst maintains a min-heap where h[0] is the worst candidate in the top-K set.
+func siftDownWorst(h []scoredCand, i int) {
+	n := len(h)
+	for {
+		l := 2*i + 1
+		if l >= n {
+			return
+		}
+		worst := l
+		if r := l + 1; r < n && candBetter(h[worst], h[r]) {
+			worst = r
+		}
+		if !candBetter(h[i], h[worst]) {
+			return
+		}
+		h[i], h[worst] = h[worst], h[i]
+		i = worst
+	}
+}
+
+func pushTopCand(top []scoredCand, need int, c scoredCand) []scoredCand {
+	if len(top) < need {
+		top = append(top, c)
+		if len(top) == need {
+			for i := need/2 - 1; i >= 0; i-- {
+				siftDownWorst(top, i)
+			}
+		}
+		return top
+	}
+	if candBetter(c, top[0]) {
+		top[0] = c
+		siftDownWorst(top, 0)
+	}
+	return top
+}
+
 // --- Hybrid Search (Clipstral semantic + lexical boost) ---
 func lexicalScore(qLower string, terms []string, it *IndexItem) float64 {
-	titleL := strings.ToLower(it.Title)
-	pathL := strings.ToLower(it.Path)
-	subL := strings.ToLower(it.Subtitle)
-	snipL := strings.ToLower(it.Snippet)
+	var titleL, pathL, subL, snipL string
+	var isInstallRm bool
+	if it.lowerReady {
+		titleL = it.titleLow
+		pathL = it.pathLow
+		subL = it.subLow
+		snipL = it.snipLow
+		isInstallRm = it.isInstallRm
+	} else {
+		titleL = strings.ToLower(it.Title)
+		pathL = strings.ToLower(it.Path)
+		subL = strings.ToLower(it.Subtitle)
+		snipL = strings.ToLower(it.Snippet)
+		isInstallRm = strings.HasPrefix(it.Path, "install.") || strings.HasPrefix(it.Path, "remove.")
+	}
 
 	var score float64
 	if titleL == qLower {
@@ -2852,7 +3348,7 @@ func lexicalScore(qLower string, terms []string, it *IndexItem) float64 {
 		score += 0.15
 	} else if it.Category == "commands" && score > 0 {
 		// Boost primary Omarchy actions, but keep install.*/remove.* below installed apps on bare app-name queries.
-		if strings.HasPrefix(it.Path, "install.") || strings.HasPrefix(it.Path, "remove.") {
+		if isInstallRm {
 			score -= 0.05
 		} else {
 			score += 0.10
@@ -2873,7 +3369,10 @@ func (d *Daemon) handleSearch(req Request) map[string]any {
 	}
 	q := strings.TrimSpace(req.Query)
 	qLower := strings.ToLower(q)
-	terms := strings.Fields(qLower)
+	var terms []string
+	if strings.ContainsAny(qLower, " \t") {
+		terms = strings.Fields(qLower)
+	}
 
 	var instantResults []SearchResult
 	if q != "" {
@@ -2904,6 +3403,9 @@ func (d *Daemon) handleSearch(req Request) map[string]any {
 		if len(instantResults) > 0 {
 			// Instant calc/web result: avoid Clipstral HTTP latency so response stays < 0.5 ms.
 			mode = instantResults[0].Category + "+fuzzy"
+		} else if utf8.RuneCountInString(q) < 2 {
+			// Single-character keystrokes: serve instant lexical results without waking Clipstral.
+			mode = "fuzzy"
 		} else if v, ok := d.embedQuery(q); ok {
 			qVec = v
 			mode = "clipstral+fuzzy"
@@ -2912,116 +3414,147 @@ func (d *Daemon) handleSearch(req Request) map[string]any {
 		}
 	}
 
-	now := time.Now().Unix()
-	d.mu.RLock()
-	d.frecMu.RLock()
-	cands := make([]SearchResult, 0, len(instantResults)+len(d.items))
-	cands = append(cands, instantResults...)
-	for _, it := range d.items {
-		if cat != "all" && it.Category != cat {
-			continue
-		}
-		if q == "" {
-			// Empty query: top frecency apps & commands + curated quick actions + recent files
-			var sc float64
-			reason := "Recent"
-			if entry, ok := d.frecency[it.ID]; ok && entry.Count > 0 && (it.Category == "apps" || it.Category == "commands") {
-				sc = 2.0 + frecencyBoost(entry, now)
-				reason = "Frequent"
-			} else if it.Category == "commands" {
-				if prio, ok := quickActionPriority[it.ID]; ok {
-					sc = 1.2 + prio
-					reason = "Quick Action"
-				} else if cat == "commands" {
-					sc = 0.5 + float64(it.Mtime)/1e12
-					reason = "Command"
-				} else {
-					continue
-				}
-			} else if it.Category == "apps" {
-				if cat == "apps" {
-					sc = 0.8 + float64(it.Mtime)/1e12
+	need := limit - len(instantResults)
+	var top []scoredCand
+	if need > 0 {
+		now := time.Now().Unix()
+		top = make([]scoredCand, 0, need)
+		d.mu.RLock()
+		d.frecMu.RLock()
+		for _, it := range d.items {
+			if cat != "all" && it.Category != cat {
+				continue
+			}
+			if q == "" {
+				// Empty query: top frecency apps & commands + curated quick actions + recent files
+				var sc float64
+				reason := "Recent"
+				if entry, ok := d.frecency[it.ID]; ok && entry.Count > 0 && (it.Category == "apps" || it.Category == "commands") {
+					sc = 2.0 + frecencyBoost(entry, now)
+					reason = "Frequent"
+				} else if it.Category == "commands" {
+					if prio, ok := quickActionPriority[it.ID]; ok {
+						sc = 1.2 + prio
+						reason = "Quick Action"
+					} else if cat == "commands" {
+						sc = 0.5 + float64(it.Mtime)/1e12
+						reason = "Command"
+					} else {
+						continue
+					}
+				} else if it.Category == "apps" {
+					if cat == "apps" {
+						sc = 0.8 + float64(it.Mtime)/1e12
+					} else {
+						sc = float64(it.Mtime) / 1e10
+					}
+					reason = "Application"
 				} else {
 					sc = float64(it.Mtime) / 1e10
+					if it.Category == "images" || it.Category == "docs" {
+						sc += 0.05
+					}
 				}
-				reason = "Application"
-			} else {
-				sc = float64(it.Mtime) / 1e10
-				if it.Category == "images" || it.Category == "docs" {
-					sc += 0.05
-				}
+				top = pushTopCand(top, need, scoredCand{it: it, score: sc, emptyReason: reason})
+				continue
 			}
-			cands = append(cands, SearchResult{
-				ID: it.ID, Title: it.Title, Subtitle: it.Subtitle, Path: it.Path,
-				Category: it.Category, Mime: it.Mime, Score: sc, MatchReason: reason,
-				Snippet: trimSnippet(it.Snippet, 260), Thumb: it.Thumb, Icon: it.Icon,
-				Exec: it.Exec, SizeBytes: it.Size, Mtime: it.Mtime,
-			})
-			continue
-		}
 
-		lex := lexicalScore(qLower, terms, it)
-		var sem float64
-		if qVec != nil && it.HasVec {
-			sem = dotProduct(qVec, it.Vec)
-		}
-		// Clipstral cross-modal (text->image/video) cosine ranges ~0.16..0.48 for strong matches;
-		// text->text cosine baseline is ~0.48..0.85. Calibrate both onto a clean 0..1 scale.
-		var semNorm float64
-		if it.Category == "images" || it.Category == "videos" {
-			semNorm = (sem - 0.14) * 2.8
-		} else {
-			semNorm = (sem - 0.52) * 2.6
-		}
-		if semNorm < 0 {
-			semNorm = 0
-		}
-		total := semNorm + lex
-		if lex == 0 && semNorm < 0.14 {
-			continue
-		}
-		var fBoost float64
-		if it.Category == "apps" || it.Category == "commands" {
-			if entry, ok := d.frecency[it.ID]; ok && entry.Count > 0 {
-				fBoost = frecencyBoost(entry, now)
-				total += fBoost
+			lex := lexicalScore(qLower, terms, it)
+			var semNorm float64
+			if qVec != nil && it.HasVec {
+				sem := dotProduct(qVec, it.Vec)
+				// Clipstral cross-modal (text->image/video) cosine ranges ~0.16..0.48 for strong matches;
+				// text->text cosine baseline is ~0.48..0.85. Calibrate both onto a clean 0..1 scale.
+				if it.Category == "images" || it.Category == "videos" {
+					semNorm = (sem - 0.14) * 2.8
+				} else {
+					semNorm = (sem - 0.52) * 2.6
+				}
+				if semNorm < 0 {
+					semNorm = 0
+				}
 			}
+			total := semNorm + lex
+			if lex == 0 && semNorm < 0.14 {
+				continue
+			}
+			var fBoost float64
+			if it.Category == "apps" || it.Category == "commands" {
+				if entry, ok := d.frecency[it.ID]; ok && entry.Count > 0 {
+					fBoost = frecencyBoost(entry, now)
+					total += fBoost
+				}
+			}
+			top = pushTopCand(top, need, scoredCand{
+				it:      it,
+				score:   total,
+				semNorm: semNorm,
+				lex:     lex,
+				fBoost:  fBoost,
+			})
 		}
-		reason := "Filename"
-		if it.Category == "commands" {
-			reason = "Command"
-		} else if it.Category == "apps" {
-			reason = "Application"
-		}
-		if qVec != nil && it.HasVec && semNorm >= 0.14 {
-			pct := int(math.Min(99, math.Max(1, math.Round(semNorm*100))))
-			if lex > 0.4 {
-				reason = fmt.Sprintf("Match · Clipstral %d%%", pct)
+		d.frecMu.RUnlock()
+		d.mu.RUnlock()
+	}
+
+	sort.Slice(top, func(i, j int) bool {
+		return candBetter(top[i], top[j])
+	})
+
+	cands := make([]SearchResult, 0, len(instantResults)+len(top))
+	cands = append(cands, instantResults...)
+	for _, sc := range top {
+		it := sc.it
+		var reason, snip string
+		if q == "" {
+			reason = sc.emptyReason
+			if it.lowerReady {
+				snip = it.snipShort
 			} else {
-				reason = fmt.Sprintf("Clipstral ANE %d%%", pct)
+				snip = trimSnippet(it.Snippet, 260)
 			}
-		} else if fBoost > 0 {
-			reason = "Frequent"
+		} else {
+			reason = "Filename"
+			if it.Category == "commands" {
+				reason = "Command"
+			} else if it.Category == "apps" {
+				reason = "Application"
+			}
+			if qVec != nil && it.HasVec && sc.semNorm >= 0.14 {
+				pct := int(math.Min(99, math.Max(1, math.Round(sc.semNorm*100))))
+				if sc.lex > 0.4 {
+					reason = fmt.Sprintf("Match · Clipstral %d%%", pct)
+				} else {
+					reason = fmt.Sprintf("Clipstral ANE %d%%", pct)
+				}
+			} else if sc.fBoost > 0 {
+				reason = "Frequent"
+			}
+			if it.lowerReady {
+				snip = it.snipSearch
+			} else {
+				snip = trimSnippet(it.Snippet, 320)
+			}
 		}
 		cands = append(cands, SearchResult{
 			ID: it.ID, Title: it.Title, Subtitle: it.Subtitle, Path: it.Path,
-			Category: it.Category, Mime: it.Mime, Score: total, MatchReason: reason,
-			Snippet: trimSnippet(it.Snippet, 320), Thumb: it.Thumb, Icon: it.Icon,
+			Category: it.Category, Mime: it.Mime, Score: sc.score, MatchReason: reason,
+			Snippet: snip, Thumb: it.Thumb, Icon: it.Icon,
 			Exec: it.Exec, SizeBytes: it.Size, Mtime: it.Mtime,
 		})
 	}
-	d.frecMu.RUnlock()
-	d.mu.RUnlock()
 
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].Score == cands[j].Score {
-			if cands[i].Mtime == cands[j].Mtime {
-				return cands[i].Title < cands[j].Title
+	if len(instantResults) > 1 {
+		sort.Slice(cands, func(i, j int) bool {
+			if cands[i].Score == cands[j].Score {
+				if cands[i].Mtime == cands[j].Mtime {
+					return cands[i].Title < cands[j].Title
+				}
+				return cands[i].Mtime > cands[j].Mtime
 			}
-			return cands[i].Mtime > cands[j].Mtime
-		}
-		return cands[i].Score > cands[j].Score
-	})
+			return cands[i].Score > cands[j].Score
+		})
+	}
 	if len(cands) > limit {
 		cands = cands[:limit]
 	}
@@ -3039,11 +3572,31 @@ func trimSnippet(s string, maxLen int) string {
 	if len(s) <= maxLen {
 		return s
 	}
-	return s[:maxLen] + "…"
+	return truncateUTF8(s, maxLen) + "…"
 }
 
 func unitActive(unit string) bool {
-	return exec.Command("systemctl", "--user", "is-active", "--quiet", unit).Run() == nil
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "systemctl", "--user", "is-active", "--quiet", unit).Run() == nil
+}
+
+func (d *Daemon) whisperReadyCached() bool {
+	d.whisperMu.Lock()
+	if !d.whisperCheckedAt.IsZero() && time.Since(d.whisperCheckedAt) < 15*time.Second {
+		v := d.whisperReady
+		d.whisperMu.Unlock()
+		return v
+	}
+	d.whisperMu.Unlock()
+
+	_, err := exec.LookPath("ane-whisper")
+	ready := err == nil
+	d.whisperMu.Lock()
+	d.whisperReady = ready
+	d.whisperCheckedAt = time.Now()
+	d.whisperMu.Unlock()
+	return ready
 }
 
 func whisperRecording() bool {
@@ -3088,7 +3641,7 @@ func (d *Daemon) handleStatus() map[string]any {
 	cur := d.currentFile
 	d.stateMu.RUnlock()
 
-	gameActive := isGameRunning()
+	gameActive := d.isGameRunningCached()
 	backendStr := "H16 ANE + G17P Vulkan (standby)"
 	if gameActive {
 		backendStr = "Paused while gaming (safe mode)"
@@ -3100,7 +3653,6 @@ func (d *Daemon) handleStatus() map[string]any {
 	if indexing && todo > 0 {
 		prog = float64(done) / float64(todo)
 	}
-	_, whisperErr := exec.LookPath("ane-whisper")
 
 	return map[string]any{
 		"ok": true,
@@ -3124,15 +3676,15 @@ func (d *Daemon) handleStatus() map[string]any {
 		},
 		"services": map[string]any{
 			"voice_isolate": map[string]any{
-				"active": unitActive("ane-voice-isolate.service"),
+				"active": d.unitActiveCached("ane-voice-isolate.service", 5*time.Second),
 				"device": "ANE Voice Isolated Mic",
 			},
 			"camera_denoise": map[string]any{
-				"active": unitActive("aurora-camera-denoise.service"),
+				"active": d.unitActiveCached("aurora-camera-denoise.service", 5*time.Second),
 				"models": "VGA / 720p / 1080p H16 ANE",
 			},
 			"whisper": map[string]any{
-				"ready":     whisperErr == nil,
+				"ready":     d.whisperReadyCached(),
 				"recording": whisperRecording(),
 				"hotkey":    "Super+H / Alt+Space",
 			},
@@ -3170,11 +3722,20 @@ func unquoteSystemdVal(v string) string {
 	return v
 }
 
-// sessionEnv returns the live graphical user session environment so apps,
-// Omarchy actions, xdg-open, and wl-copy always see WAYLAND_DISPLAY, DISPLAY,
+// sessionEnv returns the live graphical user session environment (cached for 15s)
+// so apps, Omarchy actions, systemd-run, xdg-open, and wl-copy always see
+// XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS, WAYLAND_DISPLAY, DISPLAY,
 // HYPRLAND_INSTANCE_SIGNATURE, OMARCHY_PATH, and /usr/share/omarchy/bin even
 // if ane-spotlightd booted before the compositor finished importing them.
 func (d *Daemon) sessionEnv() []string {
+	d.envMu.Lock()
+	if len(d.cachedEnv) > 0 && time.Since(d.envCheckedAt) < 15*time.Second {
+		cp := append([]string(nil), d.cachedEnv...)
+		d.envMu.Unlock()
+		return cp
+	}
+	d.envMu.Unlock()
+
 	envMap := make(map[string]string)
 	for _, kv := range os.Environ() {
 		if k, v, ok := strings.Cut(kv, "="); ok {
@@ -3182,7 +3743,10 @@ func (d *Daemon) sessionEnv() []string {
 		}
 	}
 	if !d.disableSystemctl {
-		if out, err := exec.Command("systemctl", "--user", "show-environment").Output(); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		out, err := exec.CommandContext(ctx, "systemctl", "--user", "show-environment").Output()
+		cancel()
+		if err == nil {
 			for _, line := range strings.Split(string(out), "\n") {
 				line = strings.TrimSpace(line)
 				if k, v, ok := strings.Cut(line, "="); ok && k != "" {
@@ -3195,6 +3759,9 @@ func (d *Daemon) sessionEnv() []string {
 	if rt == "" {
 		rt = fmt.Sprintf("/run/user/%d", os.Getuid())
 		envMap["XDG_RUNTIME_DIR"] = rt
+	}
+	if envMap["DBUS_SESSION_BUS_ADDRESS"] == "" {
+		envMap["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + filepath.Join(rt, "bus")
 	}
 	if envMap["WAYLAND_DISPLAY"] == "" {
 		if entries, err := os.ReadDir(rt); err == nil {
@@ -3231,7 +3798,18 @@ func (d *Daemon) sessionEnv() []string {
 	for k, v := range envMap {
 		out = append(out, k+"="+v)
 	}
-	return out
+	d.envMu.Lock()
+	d.cachedEnv = out
+	d.envCheckedAt = time.Now()
+	d.envMu.Unlock()
+	return append([]string(nil), out...)
+}
+
+func isValidAbsFilePath(p string) bool {
+	if p == "" || strings.HasPrefix(p, "-") || !filepath.IsAbs(p) {
+		return false
+	}
+	return !strings.ContainsAny(p, "\x00\r\n")
 }
 
 func (d *Daemon) startDetached(name string, args ...string) error {
@@ -3266,7 +3844,11 @@ func (d *Daemon) handleAction(req Request) map[string]any {
 		if active {
 			verb = "stop"
 		}
-		if err := exec.Command("systemctl", "--user", verb, "ane-voice-isolate.service").Run(); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := exec.CommandContext(ctx, "systemctl", "--user", verb, "ane-voice-isolate.service").Run()
+		cancel()
+		d.invalidateUnitCache("ane-voice-isolate.service")
+		if err != nil {
 			return map[string]any{"ok": false, "message": err.Error()}
 		}
 		msg := "ANE Voice Isolated Mic enabled"
@@ -3289,12 +3871,14 @@ func (d *Daemon) handleAction(req Request) map[string]any {
 		return map[string]any{"ok": true, "message": "Toggled ANE Whisper dictation"}
 
 	case "upscale":
-		if req.Path == "" {
-			return map[string]any{"ok": false, "message": "missing path"}
+		if !isValidAbsFilePath(req.Path) {
+			return map[string]any{"ok": false, "message": "invalid file path"}
 		}
 		ext := filepath.Ext(req.Path)
 		outPath := strings.TrimSuffix(req.Path, ext) + "_2x_ane.png"
-		out, err := exec.Command("/usr/local/bin/ane-upscale", req.Path, outPath).CombinedOutput()
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		out, err := exec.CommandContext(ctx, "/usr/local/bin/ane-upscale", req.Path, outPath).CombinedOutput()
+		cancel()
 		msg := strings.TrimSpace(string(out))
 		if err != nil {
 			return map[string]any{"ok": false, "message": msg}
@@ -3310,12 +3894,14 @@ func (d *Daemon) handleAction(req Request) map[string]any {
 		return resp
 
 	case "bg_blur":
-		if req.Path == "" {
-			return map[string]any{"ok": false, "message": "missing path"}
+		if !isValidAbsFilePath(req.Path) {
+			return map[string]any{"ok": false, "message": "invalid file path"}
 		}
 		ext := filepath.Ext(req.Path)
 		outPath := strings.TrimSuffix(req.Path, ext) + "_blur_ane.png"
-		out, err := exec.Command("/usr/local/bin/ane-bg-blur", req.Path, outPath).CombinedOutput()
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		out, err := exec.CommandContext(ctx, "/usr/local/bin/ane-bg-blur", req.Path, outPath).CombinedOutput()
+		cancel()
 		msg := strings.TrimSpace(string(out))
 		if err != nil {
 			return map[string]any{"ok": false, "message": msg}
@@ -3338,11 +3924,13 @@ func (d *Daemon) handleAction(req Request) map[string]any {
 		if txt == "" {
 			return map[string]any{"ok": false, "message": "missing text"}
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 		var cmd *exec.Cmd
 		if len(txt) < 32768 {
-			cmd = exec.Command("wl-copy", "--", txt)
+			cmd = exec.CommandContext(ctx, "wl-copy", "--", txt)
 		} else {
-			cmd = exec.Command("wl-copy")
+			cmd = exec.CommandContext(ctx, "wl-copy")
 			cmd.Stdin = strings.NewReader(txt)
 		}
 		cmd.Env = d.sessionEnv()
@@ -3423,7 +4011,7 @@ func (d *Daemon) handleAction(req Request) map[string]any {
 			if strings.HasPrefix(pLower, "javascript:") || strings.HasPrefix(pLower, "data:") {
 				return map[string]any{"ok": false, "message": "unsupported URI scheme"}
 			}
-			if strings.HasPrefix(req.Path, "-") || !filepath.IsAbs(req.Path) {
+			if !isValidAbsFilePath(req.Path) {
 				return map[string]any{"ok": false, "message": "invalid file path"}
 			}
 			d.recordLaunch(req)
@@ -3435,8 +4023,8 @@ func (d *Daemon) handleAction(req Request) map[string]any {
 		return map[string]any{"ok": false, "message": "missing path or exec"}
 
 	case "reveal":
-		if req.Path == "" {
-			return map[string]any{"ok": false, "message": "missing path"}
+		if !isValidAbsFilePath(req.Path) {
+			return map[string]any{"ok": false, "message": "invalid file path"}
 		}
 		if err := d.startDetached("xdg-open", filepath.Dir(req.Path)); err != nil {
 			return map[string]any{"ok": false, "message": err.Error()}
@@ -3448,11 +4036,20 @@ func (d *Daemon) handleAction(req Request) map[string]any {
 	}
 }
 
+var connScannerBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 8*1024)
+		return &b
+	},
+}
+
 func (d *Daemon) handleConn(c net.Conn) {
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(185 * time.Second))
+	bufPtr := connScannerBufPool.Get().(*[]byte)
+	defer connScannerBufPool.Put(bufPtr)
 	scanner := bufio.NewScanner(c)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	scanner.Buffer(*bufPtr, 1024*1024)
 	if !scanner.Scan() {
 		return
 	}
@@ -3503,6 +4100,7 @@ func main() {
 
 	// Background health, game-safe guard, auto-idle-unload (3m), & incremental loop
 	go func() {
+		d.refreshGameRunning()
 		d.scanAll()
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
@@ -3511,10 +4109,35 @@ func main() {
 			case <-d.reindexCh:
 				d.scanAll()
 			case p := <-d.fileEventCh:
-				time.Sleep(150 * time.Millisecond)
-				d.indexSinglePath(p)
+				// Coalesce rapid bursts of inotify events so index.bin is written once per burst.
+				batch := map[string]bool{p: true}
+				debounce := time.NewTimer(150 * time.Millisecond)
+			drainLoop:
+				for len(batch) < 64 {
+					select {
+					case nextP := <-d.fileEventCh:
+						batch[nextP] = true
+					case <-debounce.C:
+						break drainLoop
+					}
+				}
+				if !debounce.Stop() {
+					select {
+					case <-debounce.C:
+					default:
+					}
+				}
+				changed := false
+				for path := range batch {
+					if d.indexSinglePathNoSave(path) {
+						changed = true
+					}
+				}
+				if changed {
+					_ = d.saveIndex()
+				}
 			case <-ticker.C:
-				if isGameRunning() {
+				if d.refreshGameRunning() {
 					d.stateMu.Lock()
 					d.gamePaused = true
 					d.stateMu.Unlock()
@@ -3537,8 +4160,9 @@ func main() {
 					}
 					d.pendingPaths = make(map[string]bool)
 					d.pendingMu.Unlock()
+					changed := false
 					for i, p := range pending {
-						if isGameRunning() {
+						if d.refreshGameRunning() {
 							d.pendingMu.Lock()
 							for _, rem := range pending[i:] {
 								d.pendingPaths[rem] = true
@@ -3546,15 +4170,24 @@ func main() {
 							d.pendingMu.Unlock()
 							break
 						}
-						d.indexSinglePath(p)
+						if d.indexSinglePathNoSave(p) {
+							changed = true
+						}
+					}
+					if changed {
+						_ = d.saveIndex()
 					}
 				}
 
 				// Auto-unload Clipstral after 3 minutes idle to free 1.75 GB GPU RAM & 126 ANE programs
 				if !busy && !last.IsZero() && time.Since(last) > 3*time.Minute {
 					d.stopClipstral("idle timeout (3m)")
-				} else if unitActive("ane-clipstral.service") {
+				} else if d.unitActiveCached("ane-clipstral.service", 0) {
 					d.checkClipstralHealth()
+				} else {
+					d.stateMu.Lock()
+					d.clipstralReady = false
+					d.stateMu.Unlock()
 				}
 			}
 		}
@@ -3566,6 +4199,7 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-sigCh
+		_ = ln.Close()
 		_ = os.Remove(*sockPath)
 		os.Exit(0)
 	}()
@@ -3573,6 +4207,10 @@ func main() {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
 			continue
 		}
 		go d.handleConn(c)

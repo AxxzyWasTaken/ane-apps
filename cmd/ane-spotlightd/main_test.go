@@ -1,13 +1,19 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestStripJSONCAndOmarchyMenu(t *testing.T) {
@@ -435,5 +441,470 @@ func TestStatusCountsAndParseANEMs(t *testing.T) {
 		if ok != tc.ok || math.Abs(got-tc.want) > 1e-6 {
 			t.Errorf("parseANEMs(%q) = (%v, %v), want (%v, %v)", tc.line, got, ok, tc.want, tc.ok)
 		}
+	}
+}
+
+func newMockClipstralServer(t *testing.T, hits *atomic.Int64) *httptest.Server {
+	t.Helper()
+	vec := make([]float32, embedDim)
+	for i := range vec {
+		vec[i] = float32((i%13)-6) * 0.01
+	}
+	vec = normalizeVec(vec)
+
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		if r.URL.Path == "/v1/embeddings" {
+			var body struct {
+				Input []any `json:"input"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			type item struct {
+				Index     int       `json:"index"`
+				Embedding []float32 `json:"embedding"`
+			}
+			data := make([]item, len(body.Input))
+			for i := range body.Input {
+				data[i] = item{Index: i, Embedding: vec}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+}
+
+func TestColdStartRestartZeroReembeds(t *testing.T) {
+	home := t.TempDir()
+	dataDir := filepath.Join(home, ".local/share/ane-spotlight")
+	thumbDir := filepath.Join(home, ".cache/ane-spotlight/thumbs")
+	sockPath := filepath.Join(home, "s.sock")
+
+	// Create overlapping desktop files across ~/.local/share/applications, ~/Desktop, and ~/Projects
+	// plus temp files and symlinked roots to reproduce the cold-start duplicate-ID re-embed bug.
+	appDir := filepath.Join(home, ".local/share/applications")
+	desktopDir := filepath.Join(home, "Desktop")
+	projDir := filepath.Join(home, "Projects/sample-repo/desktop")
+	docDir := filepath.Join(home, "Documents")
+	picDir := filepath.Join(home, "Pictures")
+	for _, dir := range []string{appDir, desktopDir, projDir, docDir, picDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Symlink ~/Wallpapers -> ~/Pictures to test root deduplication.
+	if err := os.Symlink(picDir, filepath.Join(home, "Wallpapers")); err != nil {
+		t.Fatal(err)
+	}
+
+	desktopA := "[Desktop Entry]\nType=Application\nName=Sample App\nExec=sample-app\n"
+	desktopB := "[Desktop Entry]\nType=Application\nName=Sample App Copy\nExec=sample-app-copy\nComment=longer comment\n"
+	desktopC := "[Desktop Entry]\nType=Application\nName=Repo Desktop\nExec=/usr/local/bin/sample-app\n"
+	if err := os.WriteFile(filepath.Join(appDir, "sample.desktop"), []byte(desktopA), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(desktopDir, "sample.desktop"), []byte(desktopB), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "sample.desktop"), []byte(desktopC), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Give them distinct mtimes to guarantee mismatch if deduplication is broken.
+	t1 := time.Now().Add(-3 * time.Hour)
+	t2 := time.Now().Add(-2 * time.Hour)
+	t3 := time.Now().Add(-1 * time.Hour)
+	_ = os.Chtimes(filepath.Join(appDir, "sample.desktop"), t1, t1)
+	_ = os.Chtimes(filepath.Join(desktopDir, "sample.desktop"), t2, t2)
+	_ = os.Chtimes(filepath.Join(projDir, "sample.desktop"), t3, t3)
+
+	// Normal doc with multi-byte UTF-8 and temp/backup files that must be ignored.
+	utf8Doc := strings.Repeat("Résumé café naïve 日本語 — ", 90)
+	docPath := filepath.Join(docDir, "notes.md")
+	if err := os.WriteFile(docPath, []byte(utf8Doc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tmp := range []string{"draft.tmp", "notes.md~", ".notes.md.swp", "#autosave#", "dl.crdownload"} {
+		if err := os.WriteFile(filepath.Join(docDir, tmp), []byte("temp"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var hits atomic.Int64
+	srv := newMockClipstralServer(t, &hits)
+	defer srv.Close()
+
+	// Run 1: initial scan embeds everything and saves index.bin.
+	d1 := newDaemon(home, srv.URL, sockPath, dataDir, thumbDir)
+	d1.disableSystemctl = true
+	d1.scanAll()
+	if hits.Load() == 0 {
+		t.Fatalf("expected initial scanAll to call mock Clipstral")
+	}
+	d1.mu.RLock()
+	n1 := len(d1.items)
+	appItem := d1.items["app:sample.desktop"]
+	docItem := d1.items[docPath]
+	projDesktopItem := d1.items[filepath.Join(projDir, "sample.desktop")]
+	d1.mu.RUnlock()
+
+	if appItem == nil || appItem.Path != filepath.Join(appDir, "sample.desktop") {
+		t.Fatalf("expected appDirs sample.desktop to win, got %+v", appItem)
+	}
+	if projDesktopItem == nil || projDesktopItem.Category == "apps" {
+		t.Fatalf("expected source-repo .desktop to be indexed as regular file, got %+v", projDesktopItem)
+	}
+	if docItem == nil || !utf8.ValidString(docItem.Snippet) {
+		t.Fatalf("expected valid UTF-8 snippet for docItem, got %+v", docItem)
+	}
+	for _, tmp := range []string{"draft.tmp", "notes.md~", ".notes.md.swp", "#autosave#", "dl.crdownload"} {
+		if _, exists := d1.items[filepath.Join(docDir, tmp)]; exists {
+			t.Fatalf("temp file %q should not be indexed", tmp)
+		}
+	}
+
+	// Run 2: cold restart from index.bin -> MUST make 0 Clipstral HTTP calls!
+	hits.Store(0)
+	d2 := newDaemon(home, srv.URL, sockPath, dataDir, thumbDir)
+	d2.disableSystemctl = true
+	d2.loadIndex()
+	if len(d2.items) != n1 {
+		t.Fatalf("loaded %d items from index.bin, want %d", len(d2.items), n1)
+	}
+	d2.scanAll()
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("cold restart triggered %d Clipstral HTTP calls, want 0", got)
+	}
+
+	// Unchanged inotify event must also NOT wake Clipstral.
+	d2.indexSinglePath(docPath)
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("unchanged indexSinglePath triggered %d Clipstral calls, want 0", got)
+	}
+
+	// Deleting ~/Projects/.../sample.desktop must NOT delete installed app:sample.desktop.
+	if err := os.Remove(filepath.Join(projDir, "sample.desktop")); err != nil {
+		t.Fatal(err)
+	}
+	d2.indexSinglePath(filepath.Join(projDir, "sample.desktop"))
+	d2.mu.RLock()
+	stillHasApp := d2.items["app:sample.desktop"] != nil
+	d2.mu.RUnlock()
+	if !stillHasApp {
+		t.Fatalf("deleting source-repo sample.desktop removed installed app:sample.desktop")
+	}
+}
+
+func TestSearchFastPathsCachingAndConcurrency(t *testing.T) {
+	dir := t.TempDir()
+	var hits atomic.Int64
+	srv := newMockClipstralServer(t, &hits)
+	defer srv.Close()
+
+	d := newDaemon(dir, srv.URL, filepath.Join(dir, "s.sock"), dir, dir)
+	d.disableSystemctl = true
+	d.stateMu.Lock()
+	d.clipstralReady = true
+	d.stateMu.Unlock()
+
+	it := &IndexItem{
+		ID: "app:yapfast.desktop", Title: "Yapfast", Subtitle: "Fast Launcher",
+		Path: "/usr/share/applications/yapfast.desktop", Category: "apps", Exec: "yapfast", Mtime: 100,
+		HasVec: true, Vec: make([]float32, embedDim),
+	}
+	it.Vec[0] = 1.0
+	it.prepareSearchFields()
+	d.items[it.ID] = it
+
+	// Empty, 1-char, and instant calc queries MUST NOT call Clipstral HTTP.
+	_ = d.handleSearch(Request{Op: "search", Query: "", Category: "all"})
+	_ = d.handleSearch(Request{Op: "search", Query: "y", Category: "all"})
+	_ = d.handleSearch(Request{Op: "search", Query: "24 * 365", Category: "all"})
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("empty/1-char/calc queries called Clipstral %d times, want 0", got)
+	}
+
+	// 2+ char semantic query calls Clipstral once, then serves from queryCache.
+	resp1 := d.handleSearch(Request{Op: "search", Query: "yapfast", Category: "all"})
+	resp2 := d.handleSearch(Request{Op: "search", Query: "YAPFAST", Category: "all"})
+	if resp1["mode"] != "clipstral+fuzzy" || resp2["mode"] != "clipstral+fuzzy" {
+		t.Fatalf("expected clipstral+fuzzy mode, got %v / %v", resp1["mode"], resp2["mode"])
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 Clipstral embedQuery call with cache hit on 2nd, got %d", got)
+	}
+
+	// Concurrent searches, status, frecency launches, and index saves under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				_ = d.handleSearch(Request{Op: "search", Query: "yapfast", Category: "all"})
+				_ = d.handleSearch(Request{Op: "search", Query: "", Category: "all"})
+				_ = d.handleStatus()
+				if i%5 == 0 {
+					d.recordLaunch(Request{ID: "app:yapfast.desktop"})
+				}
+				if id == 0 && i%10 == 0 {
+					_ = d.saveIndex()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	// Wait briefly for coalesced async frecency save to finish before TempDir cleanup.
+	for i := 0; i < 50; i++ {
+		d.frecSchedMu.Lock()
+		saving := d.frecSaving
+		d.frecSchedMu.Unlock()
+		if !saving {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestSessionEnvSecurityCalcAndCorruptIndex(t *testing.T) {
+	dir := t.TempDir()
+	d := newDaemon(dir, "http://127.0.0.1:1", filepath.Join(dir, "s.sock"), dir, dir)
+	d.disableSystemctl = true
+
+	// sessionEnv must always provide XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS.
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	env := d.sessionEnv()
+	hasRT, hasDBus := false, false
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "XDG_RUNTIME_DIR=") && len(kv) > len("XDG_RUNTIME_DIR=") {
+			hasRT = true
+		}
+		if strings.HasPrefix(kv, "DBUS_SESSION_BUS_ADDRESS=unix:path=") {
+			hasDBus = true
+		}
+	}
+	if !hasRT || !hasDBus {
+		t.Fatalf("sessionEnv missing required vars: hasRT=%v hasDBus=%v", hasRT, hasDBus)
+	}
+
+	// Security: reject invalid/flag/relative paths on reveal, upscale, bg_blur.
+	for _, act := range []string{"reveal", "upscale", "bg_blur"} {
+		for _, bad := range []string{"", "relative/file.png", "--flag", "/tmp/bad\npath"} {
+			if resp := d.handleAction(Request{Op: "action", Action: act, Path: bad}); resp["ok"] != false {
+				t.Errorf("action %q with bad path %q should fail, got %+v", act, bad, resp)
+			}
+		}
+	}
+
+	// Postfix percent edge cases in calculator.
+	calcCases := []struct {
+		q    string
+		want string
+	}{
+		{"50% + 25%", "0.75"},
+		{"100 - 20%", "99.8"},
+		{"10 % (-3)", "1"},
+	}
+	for _, tc := range calcCases {
+		res := evalCalculator(tc.q)
+		if res == nil || res.CopyText != tc.want {
+			t.Errorf("evalCalculator(%q) = %+v, want %q", tc.q, res, tc.want)
+		}
+	}
+
+	// UTF-8 safe truncation never splits multi-byte runes.
+	s := "hello 世界 café"
+	for maxB := 0; maxB <= len(s); maxB++ {
+		tr := truncateUTF8(s, maxB)
+		if len(tr) > maxB || !utf8.ValidString(tr) {
+			t.Fatalf("truncateUTF8(%q, %d) = %q invalid", s, maxB, tr)
+		}
+	}
+
+	// Corrupt index.bin with absurd item count must be safely rejected without OOM.
+	var badHdr []byte
+	badHdr = append(badHdr, []byte(indexMagic)...)
+	var cnt [4]byte
+	binary.LittleEndian.PutUint32(cnt[:], 0xFFFFFFFF)
+	badHdr = append(badHdr, cnt[:]...)
+	if err := os.WriteFile(d.indexPath, badHdr, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.loadIndex()
+	if len(d.items) != 0 {
+		t.Fatalf("expected 0 items loaded from corrupt index, got %d", len(d.items))
+	}
+}
+
+func makeBenchDaemon(b *testing.B, withVecs bool) *Daemon {
+	b.Helper()
+	dir := b.TempDir()
+	d := newDaemon(dir, "http://127.0.0.1:1", filepath.Join(dir, "s.sock"), dir, dir)
+	d.disableSystemctl = true
+
+	sampleDocSnip := strings.Repeat("Apple Silicon M4 Max neural engine Vulkan shader pipeline benchmark notes and kernel debugging documentation. ", 12)
+	var sampleVec []float32
+	if withVecs {
+		sampleVec = make([]float32, embedDim)
+		for i := range sampleVec {
+			sampleVec[i] = float32((i%17)-8) * 0.01
+		}
+		sampleVec = normalizeVec(sampleVec)
+	}
+
+	now := time.Now().Unix()
+	add := func(it *IndexItem) {
+		if withVecs {
+			it.HasVec = true
+			it.Vec = sampleVec
+		}
+		it.prepareSearchFields()
+		d.items[it.ID] = it
+	}
+
+	// 80 apps (including yapfast and omasnap)
+	for i := 0; i < 80; i++ {
+		name := "AppTool " + string(rune('A'+(i%26))) + " " + string(rune('0'+(i%10)))
+		id := "app:apptool-" + string(rune('a'+(i%26))) + "-" + string(rune('0'+(i%10))) + ".desktop"
+		if i == 0 {
+			name = "Yapfast"
+			id = "app:yapfast.desktop"
+		} else if i == 1 {
+			name = "Omasnap"
+			id = "app:omasnap.desktop"
+		}
+		add(&IndexItem{
+			ID: id, Title: name, Subtitle: "Desktop Application Utility",
+			Path: "/usr/share/applications/" + strings.TrimPrefix(id, "app:"),
+			Category: "apps", Mime: "application/x-desktop",
+			Snippet: name + " · Utility · fast native launcher tool",
+			Exec:    strings.ToLower(name), Mtime: now - int64(i*60),
+		})
+	}
+	// 90 Omarchy commands
+	for i := 0; i < 90; i++ {
+		id := "cmd:system.action" + string(rune('a'+(i%26))) + string(rune('0'+(i%10)))
+		if i == 0 {
+			id = "cmd:appearance.theme"
+		} else if i == 1 {
+			id = "cmd:appearance.background"
+		} else if i == 2 {
+			id = "cmd:system.lock"
+		}
+		add(&IndexItem{
+			ID: id, Title: "System Action " + string(rune('A'+(i%26))),
+			Subtitle: "System · Action", Path: strings.TrimPrefix(id, "cmd:"),
+			Category: "commands", Mime: "application/x-omarchy-action",
+			Snippet: "System Action · wallpaper theme screenshot lock wifi bluetooth",
+			Exec:    "omarchy-action", Mtime: now - int64(i*120),
+		})
+	}
+	// 350 images
+	for i := 0; i < 350; i++ {
+		title := "IMG_" + string(rune('0'+(i/100)%10)) + string(rune('0'+(i/10)%10)) + string(rune('0'+i%10)) + ".png"
+		if i == 42 {
+			title = "sunset_photo_beach.jpg"
+		}
+		p := "/home/user/Pictures/" + title
+		add(&IndexItem{
+			ID: p, Title: title, Subtitle: "~/Pictures · 2.4 MB", Path: p,
+			Category: "images", Mime: "image/png", Size: 2400000, Mtime: now - int64(i*300),
+		})
+	}
+	// 40 videos
+	for i := 0; i < 40; i++ {
+		title := "clip_" + string(rune('0'+(i/10)%10)) + string(rune('0'+i%10)) + ".mp4"
+		p := "/home/user/Videos/" + title
+		add(&IndexItem{
+			ID: p, Title: title, Subtitle: "~/Videos · 48.0 MB", Path: p,
+			Category: "videos", Mime: "video/mp4", Size: 48000000, Mtime: now - int64(i*600),
+		})
+	}
+	// 400 docs with realistic snippets (~1.3 KB each)
+	for i := 0; i < 400; i++ {
+		title := "notes_doc_" + string(rune('0'+(i/100)%10)) + string(rune('0'+(i/10)%10)) + string(rune('0'+i%10)) + ".md"
+		p := "/home/user/Documents/" + title
+		add(&IndexItem{
+			ID: p, Title: title, Subtitle: "~/Documents · 14 KB", Path: p,
+			Category: "docs", Mime: "text/markdown", Snippet: sampleDocSnip,
+			Size: 14000, Mtime: now - int64(i*180),
+		})
+	}
+	// 249 general files (total = 1,209)
+	for i := 0; i < 249; i++ {
+		title := "archive_" + string(rune('0'+(i/100)%10)) + string(rune('0'+(i/10)%10)) + string(rune('0'+i%10)) + ".tar.zst"
+		p := "/home/user/Downloads/" + title
+		add(&IndexItem{
+			ID: p, Title: title, Subtitle: "~/Downloads · 12.5 MB", Path: p,
+			Category: "files", Mime: "application/octet-stream",
+			Size: 12500000, Mtime: now - int64(i*240),
+		})
+	}
+
+	d.frecency["app:yapfast.desktop"] = FrecencyEntry{Count: 15, LastUsed: now - 3600}
+	d.frecency["cmd:appearance.theme"] = FrecencyEntry{Count: 8, LastUsed: now - 7200}
+	d.refreshGameRunning()
+	return d
+}
+
+func BenchmarkSearchLexical(b *testing.B) {
+	d := makeBenchDaemon(b, false)
+	reqs := []Request{
+		{Op: "search", Query: "yapfast", Category: "all", Limit: 24},
+		{Op: "search", Query: "sunset photo", Category: "images", Limit: 24},
+		{Op: "search", Query: "omasnap", Category: "apps", Limit: 24},
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = d.handleSearch(reqs[i%len(reqs)])
+	}
+}
+
+func BenchmarkSearchCalc(b *testing.B) {
+	d := makeBenchDaemon(b, false)
+	req := Request{Op: "search", Query: "24 * 365", Category: "all", Limit: 24}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = d.handleSearch(req)
+	}
+}
+
+func BenchmarkSearchEmpty(b *testing.B) {
+	d := makeBenchDaemon(b, false)
+	req := Request{Op: "search", Query: "", Category: "all", Limit: 24}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = d.handleSearch(req)
+	}
+}
+
+func BenchmarkSearchSemanticCached(b *testing.B) {
+	d := makeBenchDaemon(b, true)
+	qVec := make([]float32, embedDim)
+	for i := range qVec {
+		qVec[i] = float32((i%11)-5) * 0.01
+	}
+	d.queryCache["neural engine shader"] = normalizeVec(qVec)
+	req := Request{Op: "search", Query: "neural engine shader", Category: "all", Limit: 24}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = d.handleSearch(req)
+	}
+}
+
+func BenchmarkStatus(b *testing.B) {
+	d := makeBenchDaemon(b, true)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = d.handleStatus()
 	}
 }
