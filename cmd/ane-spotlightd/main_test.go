@@ -908,3 +908,61 @@ func BenchmarkStatus(b *testing.B) {
 		_ = d.handleStatus()
 	}
 }
+
+func TestIsGameProcessCordialAndGames(t *testing.T) {
+	if !isGameProcess("Main", "/app/bin/cordial-run\x00--profile\x00default") {
+		t.Fatalf("expected Roblox/Cordial Main process to be detected as game")
+	}
+	if !isGameProcess("cordial-run", "") {
+		t.Fatalf("expected cordial-run to be detected as game")
+	}
+	if !isGameProcess("cordial-shell", "") {
+		t.Fatalf("expected cordial-shell to be detected as game")
+	}
+	if isGameProcess("Main", "/usr/bin/python3\x00script.py") {
+		t.Fatalf("did not expect non-game Main process to be detected as game")
+	}
+	if isGameProcess("helium", "/usr/bin/helium") {
+		t.Fatalf("did not expect browser to be detected as game")
+	}
+}
+
+func TestShouldColdStartSemantic(t *testing.T) {
+	appHit := []scoredCand{{
+		it:  &IndexItem{Title: "Cordial", Category: "apps"},
+		lex: 1.0,
+	}}
+	cmdHit := []scoredCand{{
+		it:  &IndexItem{Title: "Theme", Category: "commands"},
+		lex: 0.95,
+	}}
+	weakHit := []scoredCand{{
+		it:  &IndexItem{Title: "notes.txt", Category: "docs"},
+		lex: 0.22,
+	}}
+
+	if shouldColdStartSemantic("co", "all", nil, nil) {
+		t.Fatalf("2-char prefix must not cold-start Clipstral")
+	}
+	if shouldColdStartSemantic("cordial", "all", nil, appHit) {
+		t.Fatalf("strong app prefix match must not cold-start Clipstral")
+	}
+	if shouldColdStartSemantic("theme", "all", nil, cmdHit) {
+		t.Fatalf("strong command prefix match must not cold-start Clipstral")
+	}
+	if shouldColdStartSemantic("sunset beach", "apps", []string{"sunset", "beach"}, nil) {
+		t.Fatalf("apps tab must never cold-start Clipstral")
+	}
+	if shouldColdStartSemantic("sunset beach", "commands", []string{"sunset", "beach"}, nil) {
+		t.Fatalf("commands tab must never cold-start Clipstral")
+	}
+	if !shouldColdStartSemantic("sunset", "images", nil, nil) {
+		t.Fatalf("explicit images tab >=3 runes should cold-start Clipstral")
+	}
+	if !shouldColdStartSemantic("cat on couch", "all", []string{"cat", "on", "couch"}, weakHit) {
+		t.Fatalf("multi-word semantic query without app/cmd hit should cold-start Clipstral")
+	}
+	if !shouldColdStartSemantic("cathedral", "all", nil, weakHit) {
+		t.Fatalf("unmatched single-word semantic query >=3 runes should cold-start Clipstral")
+	}
+}

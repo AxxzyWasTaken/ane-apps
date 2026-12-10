@@ -208,7 +208,39 @@ func newDaemon(home, clipstralURL, sockPath, dataDir, thumbDir string) *Daemon {
 	}
 }
 
-// isGameRunning scans /proc/*/comm (and cmdline for Proton/FEX/Sober/Steam games)
+func isGameProcess(comm, cmdline string) bool {
+	comm = strings.ToLower(strings.TrimSpace(comm))
+	switch comm {
+	case "fexinterpreter", "wine64-preload", "wine-preloader", "wineserver",
+		"sober", "cordial", "cordial-run", "cordial-shell", "gamescope",
+		"cs2", "scpsl.exe", "reaper", "lutris-wrapper":
+		return true
+	}
+	if strings.HasSuffix(comm, ".exe") {
+		return true
+	}
+	if cmdline != "" {
+		cmdL := strings.ToLower(cmdline)
+		if comm == "main" && (strings.Contains(cmdL, "cordial-run") || strings.Contains(cmdL, "io.github.luohoa97.cordial") || strings.Contains(cmdL, "libroblox")) {
+			return true
+		}
+		if len(comm) == 15 {
+			arg0 := strings.SplitN(cmdL, "\x00", 2)[0]
+			if idx := strings.LastIndexAny(arg0, `/\`); idx >= 0 {
+				arg0 = arg0[idx+1:]
+			}
+			if strings.HasSuffix(arg0, ".exe") {
+				return true
+			}
+		}
+		if comm == "java" && (strings.Contains(cmdL, "minecraft") || strings.Contains(cmdL, "lwjgl") || strings.Contains(cmdL, "prismlauncher")) {
+			return true
+		}
+	}
+	return false
+}
+
+// isGameRunning scans /proc/*/comm (and cmdline for Proton/FEX/Sober/Cordial/Steam games)
 // so Clipstral NEVER touches Vulkan GPU or H16 ANE while a game is running.
 func isGameRunning() bool {
 	entries, err := os.ReadDir("/proc")
@@ -228,32 +260,14 @@ func isGameRunning() bool {
 			continue
 		}
 		comm := strings.ToLower(strings.TrimSpace(string(commB)))
-		switch comm {
-		case "fexinterpreter", "wine64-preload", "wine-preloader", "wineserver",
-			"sober", "cordial", "gamescope", "cs2", "scpsl.exe", "reaper", "lutris-wrapper":
-			return true
-		}
-		if strings.HasSuffix(comm, ".exe") {
-			return true
-		}
-		if len(comm) == 15 {
+		var cmdline string
+		if comm == "main" || comm == "java" || len(comm) == 15 {
 			if cmdB, err := os.ReadFile(filepath.Join("/proc", name, "cmdline")); err == nil && len(cmdB) > 0 {
-				arg0 := strings.ToLower(strings.SplitN(string(cmdB), "\x00", 2)[0])
-				if idx := strings.LastIndexAny(arg0, `/\`); idx >= 0 {
-					arg0 = arg0[idx+1:]
-				}
-				if strings.HasSuffix(arg0, ".exe") {
-					return true
-				}
+				cmdline = string(cmdB)
 			}
 		}
-		if comm == "java" {
-			if cmdB, err := os.ReadFile(filepath.Join("/proc", name, "cmdline")); err == nil {
-				cmdL := strings.ToLower(string(cmdB))
-				if strings.Contains(cmdL, "minecraft") || strings.Contains(cmdL, "lwjgl") || strings.Contains(cmdL, "prismlauncher") {
-					return true
-				}
-			}
+		if isGameProcess(comm, cmdline) {
+			return true
 		}
 	}
 	return false
@@ -747,7 +761,44 @@ func (d *Daemon) embedTexts(texts []string) ([][]float32, error) {
 	})
 }
 
-func (d *Daemon) embedQuery(q string) ([]float32, bool) {
+// shouldColdStartSemantic decides whether a query warrants cold-loading the
+// multimodal Clipstral server (lily) when it is currently parked/stopped.
+// App launches, Omarchy commands, calc/web queries, and short prefixes stay
+// 100% lexical (<1 ms, 0 GPU/ANE allocation) instead of waking a 5 GB model.
+func shouldColdStartSemantic(q, cat string, terms []string, top []scoredCand) bool {
+	if utf8.RuneCountInString(q) < 3 {
+		return false
+	}
+	switch cat {
+	case "apps", "commands", "calc", "web":
+		return false
+	case "images", "videos", "docs", "files":
+		return true
+	}
+
+	var bestLex, bestAppCmdLex float64
+	for _, sc := range top {
+		if sc.lex > bestLex {
+			bestLex = sc.lex
+		}
+		if (sc.it.Category == "apps" || sc.it.Category == "commands") && sc.lex > bestAppCmdLex {
+			bestAppCmdLex = sc.lex
+		}
+	}
+
+	// Strong app or command prefix/exact match (e.g. "cordial", "roblox", "theme"): never cold-start lily.
+	if bestAppCmdLex >= 0.85 {
+		return false
+	}
+	// Multi-word descriptive query without a strong app/command hit (e.g. "cat on couch"): semantic search.
+	if len(terms) >= 2 {
+		return true
+	}
+	// Single word >= 3 runes only wakes Clipstral when lexical search has no strong title/prefix match.
+	return bestLex < 0.80
+}
+
+func (d *Daemon) embedQuery(q string, allowColdStart bool) ([]float32, bool) {
 	key := strings.TrimSpace(strings.ToLower(q))
 	if key == "" || utf8.RuneCountInString(key) < 2 {
 		return nil, false
@@ -762,15 +813,17 @@ func (d *Daemon) embedQuery(q string) ([]float32, bool) {
 	if d.isGameRunningCached() {
 		return nil, false
 	}
-	d.touchClipstral()
 	d.stateMu.RLock()
 	ready := d.clipstralReady
 	d.stateMu.RUnlock()
 	if !ready {
-		// Kick off on-demand warmup in background; serve instant fuzzy search right now!
-		d.ensureClipstralAsync()
+		if allowColdStart {
+			// Kick off on-demand warmup in background for genuine semantic queries.
+			d.ensureClipstralAsync()
+		}
 		return nil, false
 	}
+	d.touchClipstral()
 
 	vecs, err := d.callClipstralWithClient(d.queryClient, map[string]any{
 		"model": "mistral-multimodal-embed-1b",
@@ -3403,10 +3456,11 @@ func (d *Daemon) handleSearch(req Request) map[string]any {
 		if len(instantResults) > 0 {
 			// Instant calc/web result: avoid Clipstral HTTP latency so response stays < 0.5 ms.
 			mode = instantResults[0].Category + "+fuzzy"
-		} else if utf8.RuneCountInString(q) < 2 {
-			// Single-character keystrokes: serve instant lexical results without waking Clipstral.
+		} else if utf8.RuneCountInString(q) < 2 || cat == "apps" || cat == "commands" {
+			// Short prefixes and app/command tabs: serve instant lexical results without waking Clipstral.
 			mode = "fuzzy"
-		} else if v, ok := d.embedQuery(q); ok {
+		} else if v, ok := d.embedQuery(q, false); ok {
+			// Clipstral is already warm (or query vector was cached): use semantic + fuzzy scoring.
 			qVec = v
 			mode = "clipstral+fuzzy"
 		} else {
@@ -3500,6 +3554,12 @@ func (d *Daemon) handleSearch(req Request) map[string]any {
 	sort.Slice(top, func(i, j int) bool {
 		return candBetter(top[i], top[j])
 	})
+
+	// Only cold-start Clipstral (lily) after lexical scoring confirms this is a genuine
+	// semantic/multimodal query rather than an app launch, command, or short prefix.
+	if q != "" && len(instantResults) == 0 && qVec == nil && shouldColdStartSemantic(q, cat, terms, top) {
+		d.ensureClipstralAsync()
+	}
 
 	cands := make([]SearchResult, 0, len(instantResults)+len(top))
 	cands = append(cands, instantResults...)
