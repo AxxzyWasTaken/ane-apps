@@ -3872,19 +3872,59 @@ func isValidAbsFilePath(p string) bool {
 	return !strings.ContainsAny(p, "\x00\r\n")
 }
 
+// spotlightServiceArgs builds the systemd-run arguments that start an app as a transient user
+// service in app.slice at nice 0, carrying the session environment (the manager's own environment
+// can lag behind the graphical session's). Per-unit variables systemd sets itself are not copied.
+func spotlightServiceArgs(name string, args, env []string, stamp int64) []string {
+	base := filepath.Base(name)
+	unitName := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.' {
+			return r
+		}
+		return '_'
+	}, base)
+	if len(unitName) > 40 {
+		unitName = unitName[:40]
+	}
+	out := []string{"--user", "--quiet", "--collect", "--no-block", "--slice=app.slice",
+		fmt.Sprintf("--unit=app-spotlight-%s-%d", unitName, stamp),
+		"--property=ExitType=cgroup", "--property=Nice=0", "--property=KillMode=process"}
+	skip := map[string]bool{"INVOCATION_ID": true, "JOURNAL_STREAM": true, "NOTIFY_SOCKET": true,
+		"SYSTEMD_EXEC_PID": true, "MANAGERPID": true, "LISTEN_PID": true, "LISTEN_FDS": true,
+		"LISTEN_FDNAMES": true, "WATCHDOG_PID": true, "WATCHDOG_USEC": true, "MEMORY_PRESSURE_WATCH": true,
+		"MEMORY_PRESSURE_WRITE": true, "_": true}
+	for _, kv := range env {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || k == "" || skip[k] || strings.ContainsAny(kv, "\n") {
+			continue
+		}
+		out = append(out, "--setenv="+kv)
+	}
+	out = append(out, "--", name)
+	return append(out, args...)
+}
+
 func (d *Daemon) startDetached(name string, args ...string) error {
 	// Launch user apps and commands in their own transient app.slice scope so
 	// restarting ane-spotlightd.service never kills apps launched from Spotlight.
+	//
+	// A transient *service*, not a scope: a scope runs the app as our own child, so it inherits this
+	// daemon's nice value, and an unprivileged process cannot lower it again. With the unit's Nice=10
+	// that left Roblox (Cordial) and every other Spotlight-launched app at nice 10 (11 Dec). A
+	// service is forked by the systemd --user manager at nice 0 whatever this daemon runs at.
+	// ExitType=cgroup keeps the unit alive while the app runs after its launcher exits (flatpak run,
+	// gio launch).
+	env := d.sessionEnv()
 	launchName := name
 	launchArgs := args
 	if !d.disableSystemctl {
 		if sr, err := exec.LookPath("systemd-run"); err == nil {
 			launchName = sr
-			launchArgs = append([]string{"--user", "--scope", "--quiet", "--collect", "--slice=app.slice", "--", name}, args...)
+			launchArgs = spotlightServiceArgs(name, args, env, time.Now().UnixNano())
 		}
 	}
 	cmd := exec.Command(launchName, launchArgs...)
-	cmd.Env = d.sessionEnv()
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		log.Printf("ane-spotlightd: start %s failed: %v", name, err)

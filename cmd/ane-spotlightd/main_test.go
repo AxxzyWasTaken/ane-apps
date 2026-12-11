@@ -966,3 +966,24 @@ func TestShouldColdStartSemantic(t *testing.T) {
 		t.Fatalf("unmatched single-word semantic query >=3 runes should cold-start Clipstral")
 	}
 }
+
+func TestSpotlightServiceArgsStartAtNiceZeroWithSessionEnv(t *testing.T) {
+	env := []string{"WAYLAND_DISPLAY=wayland-1", "INVOCATION_ID=abc", "JOURNAL_STREAM=8:9", "FOO=bar baz"}
+	got := spotlightServiceArgs("/usr/bin/flatpak", []string{"run", "io.example.App"}, env, 42)
+	joined := strings.Join(got, "\x00")
+	for _, want := range []string{"--user", "--slice=app.slice", "--property=Nice=0", "--property=ExitType=cgroup",
+		"--unit=app-spotlight-flatpak-42", "--setenv=WAYLAND_DISPLAY=wayland-1", "--setenv=FOO=bar baz"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q in %v", want, got)
+		}
+	}
+	for _, bad := range []string{"--scope", "INVOCATION_ID", "JOURNAL_STREAM"} {
+		if strings.Contains(joined, bad) {
+			t.Errorf("unexpected %q in %v", bad, got)
+		}
+	}
+	n := len(got)
+	if got[n-3] != "/usr/bin/flatpak" || got[n-2] != "run" || got[n-1] != "io.example.App" || got[n-4] != "--" {
+		t.Errorf("command tail wrong: %v", got[n-4:])
+	}
+}
