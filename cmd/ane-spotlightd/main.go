@@ -1077,7 +1077,9 @@ func isIgnoredTempName(name string) bool {
 func (d *Daemon) watchedRoots() []string {
 	candidates := []string{
 		"Pictures", "Wallpapers", "Videos", "Documents",
-		"Downloads", "Desktop", "aurora-notes", "Projects", "Work", "Music",
+		// No "aurora-notes": the agent rewrites NOTES.md there every few minutes, and each rewrite
+		// used to cold-start Clipstral (see indexAll).
+		"Downloads", "Desktop", "Projects", "Work", "Music",
 	}
 	seenReal := make(map[string]bool, len(candidates))
 	var out []string
@@ -1860,10 +1862,15 @@ func (d *Daemon) scanAll() {
 		return
 	}
 
-	if !d.ensureClipstralSync(25 * time.Second) {
-		log.Printf("ane-spotlightd: Clipstral not ready yet; %d items searchable lexically", len(discovered))
+	// Background indexing never cold-starts Clipstral. Loading it (126 ANE programs and 1.75 GB of GPU
+	// memory) froze the whole Max twice right after a file change: 4 Dec during a game, 11 Dec on the
+	// desktop. New items stay searchable lexically and get their vectors the next time Clipstral is
+	// already warm because the user asked a semantic query.
+	if !d.checkClipstralHealth() {
+		log.Printf("ane-spotlightd: Clipstral not warm; deferring %d embeddings (items searchable lexically)", len(toEmbed))
 		return
 	}
+	d.touchClipstral()
 
 	d.stateMu.Lock()
 	d.indexTotal = len(toEmbed)
@@ -2074,9 +2081,14 @@ func (d *Daemon) indexSinglePathNoSave(path string) bool {
 		d.pendingMu.Unlock()
 		return true
 	}
-	if !d.ensureClipstralSync(20 * time.Second) {
+	// Never cold-start Clipstral for a file change (see indexAll): leave it for the next warm pass.
+	if !d.checkClipstralHealth() {
+		d.pendingMu.Lock()
+		d.pendingPaths[path] = true
+		d.pendingMu.Unlock()
 		return true
 	}
+	d.touchClipstral()
 	switch it.Category {
 	case "images":
 		if vec, thumb, err := d.embedImageFile(it.Path); err == nil && len(vec) == embedDim {
