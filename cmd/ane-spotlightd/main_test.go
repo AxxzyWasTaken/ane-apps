@@ -987,3 +987,42 @@ func TestSpotlightServiceArgsStartAtNiceZeroWithSessionEnv(t *testing.T) {
 		t.Errorf("command tail wrong: %v", got[n-4:])
 	}
 }
+
+func TestAppDirsIncludesFlatpakAndXdgDataDirs(t *testing.T) {
+	home := t.TempDir()
+	custom := filepath.Join(home, "custom-share")
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "xdg-home"))
+	t.Setenv("XDG_DATA_DIRS", custom+":/var/lib/flatpak/exports/share:/usr/share")
+
+	d := &Daemon{home: home}
+	dirs := d.appDirs()
+	want := []string{
+		filepath.Join(home, ".local/share/applications"),
+		filepath.Join(home, "xdg-home/applications"),
+		filepath.Join(home, ".local/share/flatpak/exports/share/applications"),
+		filepath.Join(custom, "applications"),
+		"/var/lib/flatpak/exports/share/applications",
+		"/usr/share/applications",
+		"/usr/local/share/applications",
+	}
+	for _, w := range want {
+		found := false
+		for _, got := range dirs {
+			if got == w {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("appDirs() missing %q; got %v", w, dirs)
+		}
+	}
+	seen := make(map[string]bool)
+	for _, got := range dirs {
+		if seen[got] {
+			t.Errorf("appDirs() returned duplicate %q in %v", got, dirs)
+		}
+		seen[got] = true
+	}
+}
+

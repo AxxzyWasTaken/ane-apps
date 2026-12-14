@@ -1103,11 +1103,37 @@ func (d *Daemon) watchedRoots() []string {
 }
 
 func (d *Daemon) appDirs() []string {
-	return []string{
-		filepath.Join(d.home, ".local/share/applications"),
-		"/usr/local/share/applications",
-		"/usr/share/applications",
+	var dirs []string
+	seen := make(map[string]bool)
+	add := func(p string) {
+		p = filepath.Clean(p)
+		if p == "" || p == "." || seen[p] {
+			return
+		}
+		seen[p] = true
+		dirs = append(dirs, p)
 	}
+	// 1. User applications & user-installed Flatpaks take highest priority.
+	add(filepath.Join(d.home, ".local/share/applications"))
+	if xdh := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdh != "" && filepath.IsAbs(xdh) {
+		add(filepath.Join(xdh, "applications"))
+	}
+	add(filepath.Join(d.home, ".local/share/flatpak/exports/share/applications"))
+	// 2. All XDG_DATA_DIRS (covers system/user Flatpak exports, Aurora overrides, etc.).
+	if xdd := strings.TrimSpace(os.Getenv("XDG_DATA_DIRS")); xdd != "" {
+		for _, entry := range filepath.SplitList(xdd) {
+			entry = strings.TrimSpace(entry)
+			if entry == "" || !filepath.IsAbs(entry) {
+				continue
+			}
+			add(filepath.Join(entry, "applications"))
+		}
+	}
+	// 3. Standard system fallbacks even if XDG_DATA_DIRS is unset or stripped.
+	add("/var/lib/flatpak/exports/share/applications")
+	add("/usr/local/share/applications")
+	add("/usr/share/applications")
+	return dirs
 }
 
 func (d *Daemon) isAppDirPath(path string) bool {
@@ -2167,7 +2193,12 @@ func (d *Daemon) runInotifyWatcher() {
 			return nil
 		})
 	}
-	watchDirs := append(d.watchedRoots(), filepath.Join(d.home, ".local/share/applications"))
+	watchDirs := append([]string(nil), d.watchedRoots()...)
+	for _, ad := range d.appDirs() {
+		if fi, err := os.Stat(ad); err == nil && fi.IsDir() {
+			watchDirs = append(watchDirs, ad)
+		}
+	}
 	extDir := filepath.Join(d.home, ".config/omarchy/extensions")
 	if fi, err := os.Stat(extDir); err == nil && fi.IsDir() {
 		watchDirs = append(watchDirs, extDir)
